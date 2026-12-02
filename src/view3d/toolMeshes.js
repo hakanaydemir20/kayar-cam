@@ -6,7 +6,7 @@ import { insertOutline, insertShapeOf } from '../tools/toolLibrary.js';
 import { mat } from './materials.js';
 import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { ENDMILL_D6 } from './endmillModelData.js';
-import { ENDMILL_MODEL, drillShank } from '../tools/toolGeom.js';
+import { ENDMILL_MODEL, drillShank, endmillFluteLen } from '../tools/toolGeom.js';
 
 const DEG = Math.PI / 180;
 
@@ -207,7 +207,19 @@ function endmillGeometry(dia, k) {
   _emGeo.set(key, g);
   return g;
 }
+/** Küre uçlu parmak freze (genel ölçü): yarım küre uç + ağız + sap, toplam boy ENDMILL_MODEL.total (çarpışma ile aynı) */
+function ballMillModel(t) {
+  const g = new THREE.Group(), R = (t.dia || 6) / 2, fl = endmillFluteLen(t), M = ENDMILL_MODEL;
+  const tip = new THREE.Mesh(new THREE.SphereGeometry(R, 28, 14, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2), mat('tialn'));
+  tip.position.y = R; g.add(tip);
+  const fm = new THREE.Mesh(new THREE.CylinderGeometry(R, R, Math.max(0.01, fl - R), 28), mat('tialn'));
+  fm.position.y = R + (fl - R) / 2; g.add(fm);
+  const sm = new THREE.Mesh(new THREE.CylinderGeometry(R, R, M.total - fl, 28), mat('carbide'));
+  sm.position.y = fl + (M.total - fl) / 2; g.add(sm);
+  return { g, y: M.total };
+}
 function endmillModel(t) {
+  if (t.shape === 'ball') return ballMillModel(t);
   const g = new THREE.Group(), d = t.dia || 6;
   g.add(new THREE.Mesh(endmillGeometry(d, 'cut'), mat('tialn')));
   g.add(new THREE.Mesh(endmillGeometry(d, 'shank'), mat('carbide')));

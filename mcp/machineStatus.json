@@ -1,0 +1,19 @@
+{
+  "_not": "CLAUDE.md 'Verified specs' maddelerinden elle yazıldı. Yeni bilgi eklenmez. 'unverified_or_wrong' içindeki ve sb20r-g.json / STATIONS içindeki tüm değerler DOĞRULANMAMIŞTIR; kesin bilgi gibi kullanılamaz.",
+  "machine": "STAR SB-20R Type G, Variation 04, FANUC 0i-TD",
+  "verified": [
+    "max çubuk çapı 20 mm",
+    "ana iş mili 10000 dev/dk, 2.2 kW",
+    "karşı iş mili 9000 dev/dk, 0.55 kW",
+    "kontrol FANUC 0i-TD",
+    "istasyonlar 1–6 ve 31–35",
+    "31–35: beş BAĞIMSIZ mil (her biri kendi ekseni/çerçevesi/takım merkezi/dönüş yönü/max devir); ortak eksen veya eşit aralık varsayılmaz"
+  ],
+  "unverified_or_wrong": [
+    "sb20r-g.json kontrolü 0i-TF diyor (doğrusu 0i-TD)",
+    "sb20r-g.json karşı mil 8000 dev/dk diyor (doğrusu 9000)",
+    "çapraz ünite 4 mil olarak modellenmiş (doğrusu 5 mil, 31–35)",
+    "T35 ön sütun olarak modellenmiş (yanlış)",
+    "sb20r-g.json ve STATIONS içindeki tüm ölçüler doğrulanmadı"
+  ]
+}

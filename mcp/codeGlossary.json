@@ -1,0 +1,40 @@
+{
+  "_not": "Yalnız src/post/postProfileKayar.json ve CLAUDE.md 'Shop dialect facts' maddelerinden derlendi. Hiçbiri makine kılavuzuyla doğrulanmadı: hepsi 'gözlenen' (atölye programlarında görülen / post profilinde yazan).",
+  "kaynakEtiketi": "gözlenen",
+  "codes": {
+    "G0": "Hızlı hareket", "G1": "Doğrusal kesme hareketi", "G2": "Saat yönünde yay", "G3": "Saat tersi yay", "G4": "Bekleme (dwell)",
+    "G7.1": "Silindirik enterpolasyon (C r ile açılır, C0. ile kapanır)",
+    "G10": "İş kaydırma yazımı (post profili: G10 P0 Z…)",
+    "G12.1": "Polar koordinat enterpolasyonu açık", "G13.1": "Polar koordinat enterpolasyonu kapalı",
+    "G17": "XY düzlemi", "G18": "ZX düzlemi", "G19": "YZ düzlemi",
+    "G28": "Referans noktasına dönüş",
+    "G50": "En yüksek devir sınırı", "G96": "Sabit kesme hızı", "G97": "Sabit devir",
+    "G98": "Dakika başına ilerleme", "G99": "Devir başına ilerleme",
+    "G83": "Kademeli delme çevrimi", "G84": "Kılavuz çevrimi (M29 ile rijit)", "G87": "Yan delme çevrimi (atölye programlarında görülür)",
+    "G76": "Çok pasolu diş çevrimi", "G92": "Diş çevrimi",
+    "G125": "Atölye lehçesi: Z sıfır kaydırma (G125Z-fs)",
+    "G130": "Atölye lehçesi P2: karşı mil çerçevesi (P2 başında)", "G131": "Atölye lehçesi P2: parça alma (N100 bölümünde)",
+    "M3": "Ana mil saat yönü (P2'de karşı mil)", "M4": "Ana mil saat tersi (P2'de karşı mil)", "M5": "Mil durdur",
+    "M6": "C kilitle", "M7": "C kilidi çöz",
+    "M8": "Soğutma açık", "M9": "Soğutma kapalı",
+    "M10": "Ayna (pens) kapa", "M11": "Ayna (pens) aç",
+    "M14": "Hava üfleme açık", "M15": "Hava üfleme kapalı",
+    "M20": "Tek çevrim", "M25": "Yağ açık", "M26": "Yağ kapalı", "M27": "Parça kontrolü",
+    "M29": "Rijit kılavuz", "M30": "Program sonu",
+    "M36": "Tahrikli takım (çapraz) dönüş", "M38": "Tahrikli takım durdur",
+    "M56": "Arka tahrikli takım dönüş", "M58": "Arka tahrikli takım durdur",
+    "M62": "Tork açık", "M63": "Tork kapalı", "M68": "Kuvvet sınırı açık", "M69": "Kuvvet sınırı kapalı",
+    "M80": "Çubuk kontrolü açık", "M81": "Çubuk kontrolü kapalı",
+    "M82": "Kanal eşleme noktası (karşı mil senkron/parça alma bölgesi)",
+    "M40": "Kanal eşleme noktası", "M41": "Kanal eşleme noktası", "M83": "Senkron kapalı (eşleme noktası değil)",
+    "M200": "Kanal bekleme (eşleme) — iki kanal burada buluşur",
+    "M98": "Alt program çağrısı (ör. M98P9012)", "M99": "Alt programdan dön / döngü (P1 sonunda M99P99)",
+    "M0": "Program durdur", "M1": "İsteğe bağlı durdur"
+  },
+  "patterns": [
+    { "re": "^T[0-9]{2}00$", "text": "Takım çağrısı (T{no}00)" },
+    { "re": "^T2000$", "text": "P2 başında takım iptal / başlangıç (atölye lehçesi)" },
+    { "re": "^T2900$", "text": "P2 parça atma takımı (atölye lehçesi)" },
+    { "re": "^#5(28|29|30|31)$|^#120$", "text": "Atölye makro değişkeni (#531 çubuk çapı, #530 boy/tutma, #529, #528, #120)" }
+  ]
+}

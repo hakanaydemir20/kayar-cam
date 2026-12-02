@@ -5,6 +5,9 @@ import { bushBodies, gangBodies, backBodies, subBodies, isNGB, mainNoseBodies, m
 import { LAYOUT } from './frames.js';
 
 const TOL = 0.05;
+/** Aynı takım mı: nesne kimliği ya da kalıcı id. Worker'a kopyalanan proje ve yorumlayıcı sonucu ayrı klonlanır
+ *  (computeClient cloneSafe) → hareket durumundaki takım, gövdelerdeki takımla aynı nesne olmayabilir. */
+export const sameTool = (a, b) => !!a && !!b && (a === b || (a.id != null && a.id === b.id && a.num === b.num));
 
 export function moved(s, dx, dy, dz) {
   if (s.t === 'box') { const b = s.b; return { ...s, b: [b[0] + dx, b[1] + dx, b[2] + dy, b[3] + dy, b[4] + dz, b[5] + dz] }; }
@@ -52,7 +55,7 @@ export function intersects(a, b, tol = TOL) {
 /** Karşı iş mili gövdesi s ile arka ünite gövdesi b çakışıyor mu. Aktif takımın eksenel (pensle eş eksenli) gövdeleri
  *  pens deliğinden ince ise sayılmaz: o bölgede takım parçanın deliğinin içindedir (oradaki temas parça kontrolünün konusu). */
 export function subHitsBack(s, b, act, tol) {
-  if (act && b.tool === act && b.t === 'cyl' && s.t === 'cyl' && s.bore != null &&
+  if (act && sameTool(b.tool, act) && b.t === 'cyl' && s.t === 'cyl' && s.bore != null &&
       Math.hypot(b.cy - s.cy, b.cz - s.cz) < 0.05 && Math.max(b.r0, b.r1) <= s.bore) return false;
   return intersects(s, b, tol);
 }
@@ -194,7 +197,7 @@ export class Collider {
     const crash = (s, part, d, margin, spin, C) => { if (d - margin > 0.005 && s.bore == null) this.crashCut(s, part, spin, C); };
     // gang ↔ parçalar, burç, karşı iş mili, arka ünite
     for (const s of g) {
-      const own = s.tool && s.tool === act1 && s.cut;
+      const own = s.cut && sameTool(s.tool, act1);
       if (!own) { const d = this.partHit(s, mainPart); if (d) { hit(nm(s), 'ana iş milindeki parça/çubuk', d, s.bore != null ? 0 : this.mp); crash(s, mainPart, d, this.mp, spin1, pose1.p.C); } }
       if (subPart) { const d = this.partHit(s, subPart); if (d) { hit(nm(s), 'karşı iş milindeki parça', d, s.bore != null ? 0 : this.mp); crash(s, subPart, d, this.mp, spin2, pose2.p.C); } }
       if (C.checkBush) for (const b of this.bush) if (X(s, b)) hit(nm(s), b.name);
@@ -212,7 +215,7 @@ export class Collider {
     // karşı iş milindeki parça ↔ arka ünite / burç
     if (subPart) {
       for (const b of this.back) {
-        if (b.tool && b.tool === act2 && b.cut) continue;
+        if (b.cut && sameTool(b.tool, act2)) continue;
         const d = this.partHit(b, subPart); if (d) { hit(nm(b), 'karşı iş milindeki parça', d, b.bore != null ? 0 : this.mp); crash(b, subPart, d, this.mp, spin2, pose2.p.C); }
       }
     }

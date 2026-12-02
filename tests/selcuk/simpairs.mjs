@@ -25,9 +25,10 @@ for (const [k, pr] of pairs) {
   const t1 = read(pr[1]), t2 = read(pr[2]);
   const d531 = num(t1, 531), L530 = num(t1, 530), cw = num(t1, 528);
   const bar = d531 ? d531 - 1 : 20;
-  const R = bar / 2, L = 30;
+  const R = bar / 2, L = process.env.LEN === "530" && L530 ? L530 : 30;
   const part = makePart({ name: k, profile: [{ z: 0, r: 0 }, { z: 0, r: R }, { z: L, r: R }, { z: L, r: 0 }], features: [], source: 'gcode' });
   const P = newProject(part); P.ops = []; P.stock.barDia = bar;
+  if (process.env.TOOLS === "auto") P.tools = P.tools.filter(t => t.num !== 1).concat([{ id: "c1", num: 1, offset: 1, name: "C/OFF", type: "cutoff", unit: "gang", width: cw || 2, noseR: 0.1, channel: 1, yPos: 0, xPos: 0, vc: 60, feed: 0.02 }]);
   const row = { k, bar, L530, cw };
   try {
     const t0 = performance.now();
@@ -62,13 +63,13 @@ for (const [k, pr] of pairs) {
     const d = derivePart(S, R, k);
     row.derive = d.part ? { L: d.L, feats: d.part.features.map(f => `${f.side}:Ø${f.dia}x${f.depth}${f.through ? 'T' : ''}`) } : d.info;
     // P2 sonrası alt iş mili stoku var mı?
-    row.subStock = ss.sub ? 'var' : (ss.prev ? 'prev' : 'yok');
+    const sub = ss.subStock?.(); row.subStock = sub ? (() => { const pr = profileElements(sub, R); return { len: pr.range ? +(pr.range.end - pr.range.front).toFixed(3) : null, els: pr.elements.map(e => e.kind + e.d0 + "x" + e.len).join(" ").slice(0,120), hole: Math.max(0, ...Array.from(sub.rin)) * 2 }; })() : "yok"; row.events = ss.events.map(e => e.type).join(",");
     row.ms = { interp: Math.round(t1i - t0), stock: Math.round(t2i - t1i) };
     // X bitirme değerleri (P1, G1 X) en küçük birkaç pozitif
     const xs = [...t1.matchAll(/G0?1[^\n(]*X(\d+\.?\d*)/g)].map(m => +m[1]).filter(v => v > 0 && v <= bar);
     row.xvals = [...new Set(xs)].sort((a, b) => a - b).slice(0, 8);
   } catch (e) { row.exc = e.stack.split('\n').slice(0, 3).join(' | '); }
-  out.push(row);
+  out.push(row); fs.writeFileSync((process.env.OUT || "sim-out.json") + ".part", JSON.stringify(out));
   console.error(k, row.exc ? 'EXC ' + row.exc : `${row.ms?.interp}+${row.ms?.stock}ms len ${row.len}`);
 }
 fs.writeFileSync(process.env.OUT || 'sim-out.json', JSON.stringify(out, null, 1));

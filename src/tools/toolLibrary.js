@@ -169,6 +169,7 @@ export const TOOL_CATALOG = [
     { label: 'Diş kateri 16ER AG55 (BSP/Whitworth)', p: { name: 'Diş 16ER AG55', type: 'thread', unit: 'gang', noseR: 0.1, vc: 80, feed: 0 } },
   ] },
   { group: 'Tahrikli — parmak freze (çapraz, $1)', items: [2, 3, 4, 5, 6].map(d => ({ label: `Parmak freze Ø${d}`, p: { name: `Parmak Freze Ø${d}`, type: 'endmill', unit: 'cross', dia: d, vc: 60 + d * 5, fz: +(0.005 + d * 0.003).toFixed(3), flutes: d <= 3 ? 2 : 3 } })) },
+  { group: 'Tahrikli — küre parmak freze (çapraz, $1)', items: [2, 3, 4, 5, 6].map(d => ({ label: `Küre parmak freze Ø${d} (genel ölçü)`, p: { name: `Küre Parmak Freze Ø${d}`, type: 'endmill', shape: 'ball', unit: 'cross', dia: d, fluteLen: 3 * d, shankDia: d, generic: true, vc: 60 + d * 5, fz: +(0.005 + d * 0.003).toFixed(3), flutes: 2 } })) },
   { group: 'Tahrikli — matkap ve kılavuz (çapraz, $1)', items: [
     ...[2, 3, 4, 5].map(d => ({ label: `Tahrikli matkap Ø${d}`, p: { name: `Tahrikli Matkap Ø${d}`, type: 'ldrill', unit: 'cross', dia: d, vc: 45 + d * 4, fz: +(0.01 + d * 0.006).toFixed(3), flutes: 2 } })),
     { label: 'Tahrikli kılavuz M4', p: { name: 'Tahrikli Kılavuz M4', type: 'ltap', unit: 'cross', dia: 4, pitch: 0.7, vc: 8 } },
@@ -285,6 +286,10 @@ export function makeTool(p) {
     ...p,
   };
   if (t.offset == null) t.offset = t.num;
+  if (t.type === 'endmill') {   // uç şekli: 'flat' (düz, varsayılan — eski projeler) | 'ball' (küre, köşe R = D/2)
+    t.shape = t.shape === 'ball' ? 'ball' : 'flat';
+    if (t.shape === 'ball') t.cornerR = (t.dia || 0) / 2;
+  }
   if (t.type === 'turn' && !INSERT_SHAPES[t.insertShape]) t.insertShape = shapeOfAngle(t.insertAngle);
   if (INSERT_SHAPES[t.insertShape]) t.insertAngle = INSERT_SHAPES[t.insertShape].angle;
   t.channel = UNITS[t.unit].channel;
@@ -323,6 +328,9 @@ export function toolNo(t) {
   const o = t.offset ?? t.num;
   return 'T' + String(t.num).padStart(2, '0') + (o !== t.num ? '-' + o : '');
 }
+
+/** Küre uçlu parmak freze mi? (yarıçap = D/2, takım boyu ucu = küre tepesi) */
+export const isBallMill = (t) => !!t && t.type === 'endmill' && t.shape === 'ball';
 
 export function findTool(tools, id) {
   return tools.find(t => t.id === id) || null;

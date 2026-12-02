@@ -64,7 +64,11 @@ function endmill(t) {
   const d = Math.max(10, Math.min(28, (t.dia || 4) * 3.2)), x0 = 60 - d / 2;
   let fl = '';
   for (let y = 16; y < 70; y += 8) fl += line(x0, y + 8, x0 + d, y, 1);
-  return wrap(path(poly([[x0, 12], [x0 + d, 12], [x0 + d, 74], [x0, 74]])) + fl + line(x0, 12, x0 + d, 12, 2) + path(poly([[49, 74], [71, 74], [71, 150], [49, 150]])) + path(poly([[40, 112], [80, 112], [80, 134], [40, 134]]), '#bfc2c6'));
+  const ball = t.shape === 'ball', r = d / 2;
+  // küre uç: üstte yarım daire (uç yukarıda); düz uç: kalın alın çizgisi
+  const body = ball ? path(`M${x0} 74 L${x0} ${12 + r} A${r} ${r} 0 0 1 ${x0 + d} ${12 + r} L${x0 + d} 74 Z`) : path(poly([[x0, 12], [x0 + d, 12], [x0 + d, 74], [x0, 74]]));
+  if (ball) { fl = ''; for (let y = 16 + r; y < 70; y += 8) fl += line(x0, y + 8, x0 + d, y, 1); }
+  return wrap(body + fl + (ball ? '' : line(x0, 12, x0 + d, 12, 2)) + path(poly([[49, 74], [71, 74], [71, 150], [49, 150]])) + path(poly([[40, 112], [80, 112], [80, 134], [40, 134]]), '#bfc2c6'));
 }
 function tap(t) {
   const d = Math.max(10, Math.min(26, (t.dia || 5) * 3)), x0 = 60 - d / 2;

@@ -19,6 +19,12 @@ export function frontDrillReach(t) {
 /** Parmak freze modeli (3d çizimler/parmak_freze_3F_D6.obj, Ø6): ağız boyu Ø6'da 20.5 mm (çapla ölçeklenir), toplam boy 50 mm */
 export const ENDMILL_MODEL = { flute: 20.5, total: 50 };
 
+/** Parmak freze ağız boyu: küre uçlu (genel ölçü) t.fluteLen (≈3·D), düz uçlu model ölçeği */
+export function endmillFluteLen(t) {
+  if (t.shape === 'ball') return t.fluteLen || 3 * (t.dia || 6);
+  return ENDMILL_MODEL.flute * (t.dia || 6) / 6;
+}
+
 /** Dönen takım (matkap, punta, kılavuz, parmak freze) eksenel profil: [{y0, y1, r, cut}] (cut = kesici bölge) */
 export function rotaryProfile(t) {
   const R = Math.max(0.3, (t.dia || 3) / 2);
@@ -42,8 +48,8 @@ export function rotaryProfile(t) {
     segs.push({ y0: y, y1: y + 22, r: R * 0.75, cut: false }); y += 22;
     segs.push({ y0: y, y1: y + 6, r: R * 0.85, cut: false }); y += 6;     // kare uç (köşegen ≈ 0.85·R·√2·… sınır)
   } else {
-    const fl = ENDMILL_MODEL.flute * (t.dia || 6) / 6;
-    segs.push({ y0: 0, y1: fl, r: R, cut: true }); y = fl;
+    const fl = endmillFluteLen(t);
+    segs.push({ y0: 0, y1: fl, r: R, cut: true, ball: t.shape === 'ball' }); y = fl;
     segs.push({ y0: y, y1: ENDMILL_MODEL.total, r: R, cut: false }); y = ENDMILL_MODEL.total;
   }
   const holder = holderType(t);
@@ -65,7 +71,7 @@ export function sleeveSpan(t) {
   const y1 = t.unit === 'front' ? 58 : 62;
   const fluteLen = Math.max(8, Math.min(45, (t.dia || 3) * 4 + 6));
   const tipH = R / Math.tan(((t.tipAngle || 118) / 2) * DEG);
-  const cutEnd = t.type === 'center' ? tipH + 6 : t.type === 'tap' || t.type === 'ltap' ? 13 : t.type === 'endmill' ? ENDMILL_MODEL.flute * (t.dia || 6) / 6 : tipH + fluteLen;
+  const cutEnd = t.type === 'center' ? tipH + 6 : t.type === 'tap' || t.type === 'ltap' ? 13 : t.type === 'endmill' ? endmillFluteLen(t) : tipH + fluteLen;
   return { y0: Math.min(y1 - 10, Math.max(14, cutEnd + 3)), y1, r: Math.max(7, R + 4) };
 }
 

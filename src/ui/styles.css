@@ -7,7 +7,7 @@
   --t1:#eaf0f6;--t2:#a7b4c2;--t3:#6f7e8d;
   --mono:'Cascadia Mono','JetBrains Mono',Consolas,'Courier New',monospace;--ui:'Segoe UI Variable Text','Segoe UI','Inter',system-ui,sans-serif;
   --disp:'Segoe UI Variable Display','Segoe UI','Inter',system-ui,sans-serif;
-  --r:10px;--code-fs:12px;--code-lh:18px;
+  --r:10px;--code-fs:18px;--code-lh:27px;
 }
 html,body{width:100%;height:100%;background:var(--bg);color:var(--t1);font:13.5px/1.4 var(--ui);overflow:hidden;-webkit-font-smoothing:antialiased}
 button{font:inherit;color:inherit;cursor:pointer}
@@ -383,7 +383,7 @@ body.no-dro .dro{display:none}
 .ged-channels{position:absolute;inset:29px 0 0;display:grid;grid-template-rows:repeat(2,minmax(0,1fr))}
 .ged-channels[hidden],.ged-combined[hidden]{display:none}
 .ged-channels section{min-height:0;display:flex;flex-direction:column;border-bottom:1px solid var(--b1)}
-.ged-channel-label{padding:4px 9px;font-size:11px;color:var(--t2);background:var(--s2);border-bottom:1px solid var(--b1)}
+.ged-channel-label{padding:6px 12px;font-size:16.5px;font-weight:600;color:var(--t2);background:var(--s2);border-bottom:1px solid var(--b1)}
 .ged-channel-body{position:relative;flex:1;min-height:0}
 .ged.ged-combined{top:29px}
 .ghint{flex:none;padding:6px 12px;font-size:11.5px;color:var(--t3);border-top:1px solid var(--b1)}
@@ -844,3 +844,18 @@ body.fin-on .player,body.fin-on .legend,body.fin-on .dro{display:none}
 .smp-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}
 .smp-tags i{font-style:normal;font-size:10.5px;padding:1px 7px;border-radius:999px;background:var(--s3);color:var(--t2)}
 .c-skip{color:var(--t3);opacity:.6;text-decoration:line-through;text-decoration-color:rgba(147,161,175,.5)}
+
+/* hesap ilerleme çubuğu (worker) */
+.cprog{position:fixed;left:50%;top:56px;transform:translateX(-50%);z-index:300;display:none;min-width:320px;max-width:min(560px,90vw);background:var(--s1);border:1px solid var(--b2);border-radius:var(--r);padding:8px 10px 9px;box-shadow:0 8px 28px rgba(0,0,0,.35)}
+.cprog.on{display:block}
+.cprog-row{display:flex;align-items:center;gap:10px;margin-bottom:6px}
+.cprog-txt{flex:1;font-size:12.5px;color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cprog-track{height:6px;border-radius:999px;background:var(--s3);overflow:hidden}
+.cprog-fill{height:100%;width:0;background:var(--star);border-radius:999px;transition:width .15s linear}
+
+/* 3D işaretleme modu mini çubuğu */
+.markbar{position:absolute;top:10px;left:10px;z-index:6;display:flex;gap:4px;align-items:center;background:var(--bg2,rgba(20,24,30,.85));border:1px solid var(--b1,#334);border-radius:8px;padding:3px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+.markbar .mk{display:inline-flex;align-items:center;justify-content:center;min-width:28px;height:26px;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--fg,#dde);font-size:12px;cursor:pointer}
+.markbar .mk:hover{background:var(--b1,rgba(255,255,255,.08))}
+.markbar .mk.on{background:var(--acc,#f59e0b);color:#111}
+.markbar .mkn{font-size:11px;opacity:.75;padding:0 6px;white-space:nowrap}

@@ -1,16 +1,16 @@
 import * as THREE from 'three';
 import { h, field, featureText } from './forms.js';
 import { PartPreview } from '../view3d/partPreview.js';
-import { toPart } from '../cad/featureRecog.js';
 import { defaultParams, GEN, pickGrip } from '../ops/generators.js';
 import { buildContext } from '../ops/context.js';
-import { surfaceCloud, selRegion } from '../ops/simMill.js';
+import { simMillCachePut } from '../ops/simMill.js';
+import { cancel as cancelJob } from '../workers/computeClient.js';
 import { backMillType, faceBoundary, simMillTools } from '../ops/simMillSetup.js';
 import { Prog } from '../toolpath/ir.js';
 import { toolNo } from '../tools/toolLibrary.js';
 
-const stages = ['Geometri', 'İş mili', 'Takım', 'Analiz ve ayarlar'];
-const patterns = [['parallelZ', 'Z boyunca paralel'], ['circC', 'C boyunca çevresel'], ['spiral', 'Sarmal'], ['contour', 'Yüzey sınırı']];
+const stages = ['Geometri', 'İş mili', 'Takım', 'Strateji ve ayarlar'];
+const patterns = [['parallelZ', 'Z boyunca paralel'], ['circC', 'C boyunca çevresel'], ['spiral', 'Sarmal'], ['contour', 'Yüzey sınırı'], ['flank', 'Yan kesme (eksene paralel düzlem)']];
 
 export function openSimMillWizard(app) {
   const project = app.project, part = project.part;
@@ -20,7 +20,7 @@ export function openSimMillWizard(app) {
   const rearParams = { ...defaultParams('backPolar'), featureId: null };
   const rearFeatures = part.features.filter(backMillType);
   const faces = new Set(), edges = new Map(), boundaries = new Map();
-  let stage = 0, channel = 1, toolId = null, picking = 'face', preview, down, analysis = null, closed = false;
+  let stage = 0, channel = 1, toolId = null, picking = 'face', preview, down, analysis = null, closed = false, computing = false;
   const rearFeature = () => rearFeatures.find(f => f.id === rearParams.featureId);
   const tools = () => simMillTools(project.tools, channel, rearFeature());
   const tool = () => tools().find(t => t.id === toolId);
@@ -90,8 +90,12 @@ export function openSimMillWizard(app) {
     highlight(); render();
   }
 
-  function analyze(recommend = false) {
-    if (!tool()) return;
+  /** Ayarların imzası: hesap sonrası herhangi bir değişiklik sonucu geçersiz kılar */
+  const signature = () => JSON.stringify([channel, toolId, channel === 2 ? rearParams : { ...params, faceIds: [...faces] }]);
+
+  async function analyze() {
+    if (!tool() || computing) return;
+    const sig = signature();
     if (channel === 2) {
       try {
         const f = rearFeature(), type = backMillType(f);
@@ -115,31 +119,43 @@ export function openSimMillWizard(app) {
         const moves = prog.items.filter(item => item.k === 'line').length;
         if (!moves) throw new Error('Arka alın için kesme hareketi oluşmadı.');
         analysis = { note: type === 'backPolar' ? 'X2–C2 polar alın konturu.' : 'C2 indeksli arka alın kanalı.',
-          range: `Arka Z derinliği ${f.depth} mm`, moves };
+          range: `Arka Z derinliği ${f.depth} mm`, moves, sig };
       } catch (error) { analysis = { error: error.message }; }
       return;
     }
     if (!faces.size) return;
     params.faceIds = [...faces];
     try {
-      const cloud = surfaceCloud(mesh, q => toPart(part.fixture, q), params.faceIds, 0.3, 8000);
-      const region = selRegion(cloud);
-      if (!region) throw new Error('Seçimden işlenebilir C/Z bölgesi elde edilemedi.');
-      if (recommend) params.strategy = region.full ? 'circC' : 'parallelZ';
       if (!Number.isFinite(params.ap) || params.ap <= 0 || !Number.isFinite(params.stepover) || params.stepover <= 0 || params.stepover > 1)
         throw new Error('Kat derinliği pozitif, yanal adım 0–1 × D aralığında olmalı.');
       for (const key of ['stockLeave', 'approach', 'finishAllow']) {
         if (!Number.isFinite(params[key]) || params[key] < 0) throw new Error('Pay ve yaklaşma değerleri sıfır veya pozitif olmalı.');
       }
       if (params.feed != null && (!Number.isFinite(params.feed) || params.feed <= 0)) throw new Error('İlerleme pozitif olmalı veya takımın değeri için boş bırakılmalı.');
-      const prog = new Prog(1);
-      GEN.simMill(prog, buildContext(project), { name: 'Simültane ön analiz', params }, tool());
-      const moves = prog.items.filter(item => item.k === 'line').length;
-      if (!moves) throw new Error('Bu seçim için kesme hareketi oluşmadı.');
-      analysis = { note: (region.full ? 'Tam çevre için C boyunca tarama önerilir.' : 'Yerel yüzeyler için Z boyunca tarama önerilir.'), moves,
-        range: `Z ${region.z0.toFixed(2)}–${region.z1.toFixed(2)} mm` };
-    } catch (error) { analysis = { error: error.message }; }
+    } catch (error) { analysis = { error: error.message }; return; }
+    computing = true; analysis = null; render();
+    try {
+      // ağır hesap worker'da (ilerleme çubuğu + İptal); STEP metni gönderilmez
+      const payload = { project: { ...project, part: { ...part, stepB64: undefined } }, params: { ...params, faceIds: [...faces] }, tool: tool() };
+      const r = await app.compute('simMillAnalyze', payload, 'Simültane frezeleme takım yolu');
+      const region = r.region;
+      if (!region) throw new Error('Seçimden işlenebilir C/Z bölgesi elde edilemedi.');
+      if (!r.moves) throw new Error(region.z1 - region.z0 < 0.05
+        ? 'Seçilen yüzey çapraz frezeyle işlenebilir bir Z aralığı vermiyor (ör. ön/arka alın düzlemi). "Geri" ile Geometri adımına dönüp çevredeki yüzeyleri seçin.'
+        : 'Bu seçim için kesme hareketi oluşmadı: yüzey takımın erişemediği yerde ya da pay/yaklaşma değerleri yüzeyi tamamen kaplıyor. Stratejiyi veya payları değiştirip "Hesapla"ya basın.');
+      // işlem oluşturulunca runPipeline aynı takım yolunu yeniden hesaplamasın
+      if (r.geom) simMillCachePut(r.geom.key, r.geom);
+      const rec = region.full ? 'circC' : 'parallelZ';
+      analysis = { note: (region.full ? 'Tam çevre için C boyunca tarama önerilir.' : 'Yerel yüzeyler için Z boyunca tarama önerilir.')
+        + (params.strategy !== rec ? ` (Öneri: ${patterns.find(x => x[0] === rec)[1]}.)` : ''), moves: r.moves,
+        range: `Z ${region.z0.toFixed(2)}–${region.z1.toFixed(2)} mm`, sig };
+    } catch (error) {
+      analysis = error.cancelled ? { error: 'Hesap iptal edildi. Ayarları değiştirip yeniden "Hesapla"ya basabilirsiniz.' } : { error: error.message };
+    } finally { computing = false; }
+    if (signature() !== sig) analysis = null;   // hesap sürerken ayar değiştiyse sonuç geçersiz
   }
+
+  const valid = () => !!analysis && !analysis.error && analysis.sig === signature();
 
   function render() {
     if (closed) return;
@@ -208,20 +224,20 @@ export function openSimMillWizard(app) {
       fields.append(field(params, 'finishPass', 'Finiş pasosu', '', 'bool', change));
       }
       side.append(h('p', {}, `Path ${channel} · ${toolNo(tool())} · ${channel === 1 ? faces.size + ' yüzey' : featureText(rearFeature())}`), fields,
-        h('button', { class: 'btn', onclick: () => { analyze(); render(); } }, 'Ayarları analiz et'));
+        h('button', { class: 'btn' + (valid() ? '' : ' pri'), disabled: computing, onclick: async () => { await analyze(); render(); } }, computing ? 'Hesaplanıyor…' : 'Hesapla'),
+        h('p', { class: 'hint' }, 'Strateji ve ayarları seçin, sonra "Hesapla"ya basın. Hesaptan sonra yapılan her değişiklik yeniden hesap ister.'));
       if (analysis?.error) side.append(h('p', { class: 'msg e', role: 'alert' }, analysis.error));
-      else if (analysis) side.append(h('p', { class: 'hint', role: 'status' }, `${analysis.note} ${analysis.range} · ${analysis.moves} ilerleme bloğu. Çarpışma ve stok kontrolü işlem oluşturulduktan sonra yapılır.`));
+      else if (valid()) side.append(h('p', { class: 'hint', role: 'status' }, `${analysis.note} ${analysis.range} · ${analysis.moves} ilerleme bloğu. Çarpışma ve stok kontrolü işlem oluşturulduktan sonra yapılır.`));
     }
     const enabled = stage === 0 ? true
       : stage === 1 ? channel === 1 ? faces.size > 0 : true
-        : stage === 2 ? !!tool() && (channel === 1 || !!rearFeature()) : !!analysis && !analysis.error;
+        : stage === 2 ? !!tool() && (channel === 1 || !!rearFeature()) : valid();
     side.append(h('div', { class: 'btnrow opwizard-actions' },
       h('button', { class: 'btn', onclick: () => { if (stage === 0) app.closeModal(); else { stage--; render(); } } }, stage ? 'Geri' : 'Vazgeç'),
-      h('button', { class: 'btn pri', disabled: !enabled, onclick: () => {
+      h('button', { class: 'btn pri', disabled: !enabled || computing, onclick: () => {
         if (app.project !== project) { app.closeModal(); return; }
-        if (stage < 3) { stage++; if (stage === 3) analyze(true); render(); return; }
-        analyze();
-        if (analysis?.error || !tool()) { render(); return; }
+        if (stage < 3) { stage++; render(); return; }   // aşama geçişinde hesap yok
+        if (!valid() || !tool()) { render(); return; }
         app.closeModal();
         if (channel === 2) app.addOp(backMillType(rearFeature()), { toolId, params: { ...rearParams } });
         else app.addOp('simMill', { toolId, params: { ...params, faceIds: [...faces], edgeRefs: [...edges.keys()] } });
@@ -231,6 +247,7 @@ export function openSimMillWizard(app) {
   render();
   app.openModal('Simültane frezeleme', body, { wide: true, cls: 'opwizard', onClose: () => {
     closed = true;
+    if (computing) cancelJob('simMillAnalyze');
     disposeSelection();
     if (preview) {
       preview.controls.dispose();

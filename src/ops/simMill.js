@@ -5,6 +5,9 @@
 // diskin altındaki en yüksek nokta takımın inebileceği X'i verir (örnekleme boşluğu yok → dalma yok).
 // Bütün parça yüzeyi kontrol yüzeyidir (seçilmeyen yüzeylere de dalınmaz); seçili yüzeyler bölgeyi belirler.
 
+import { isBallMill } from '../tools/toolLibrary.js';
+import { report, phase } from '../util/progress.js';
+
 const DEG = Math.PI / 180;
 const r3 = (v) => Math.round(v * 1000) / 1000;
 const MAX_CLOUD = 400000;   // nokta bulutu bellek sınırı
@@ -29,6 +32,7 @@ export function surfaceCloud(mesh, toPartFn, faceIds, spacing = 0.12, maxPts = M
   const d = new Float32Array(N), a = new Float32Array(N), b = new Float32Array(N), s = new Uint8Array(N);
   let m = 0;
   for (let t = 0; t < nTri; t++) {
+    if ((t & 1023) === 0) report(t / nTri, 'Yüzey noktaları');
     const [A, B, C] = tris[t];
     const on = sel.has(F ? F[t] : -1) ? 1 : 0;
     const n = Math.max(1, Math.ceil(Ls[t] / sp));
@@ -37,6 +41,7 @@ export function surfaceCloud(mesh, toPartFn, faceIds, spacing = 0.12, maxPts = M
       d[m] = A[0] * w + B[0] * u + C[0] * v; a[m] = A[1] * w + B[1] * u + C[1] * v; b[m] = A[2] * w + B[2] * u + C[2] * v; s[m] = on; m++;
     }
   }
+  report(1);
   return { d, a, b, sel: s, n: N, spacing: sp };
 }
 
@@ -147,9 +152,53 @@ export function triDiskMax(v, t, cp, sp, Y, Z, R) {
   return best;
 }
 
+/** Küre uçlu freze (yarıçap R) için üçgen üzerinde TAM drop-cutter: takım ucu (küre tepesi) yüksekliği u.
+ *  Küre merkezi (Y, Z, u+R); üçgene değene kadar indirilir. Testler: köşe, kenar (kapalı form, içbükey
+ *  fonksiyonun en büyüğü), yüzey (teğet noktası üçgen içindeyse). Değmiyorsa −∞. */
+export function triBallMax(v, t, cp, sp, Y, Z, R) {
+  const x = [0, 0, 0], y = [0, 0, 0], u = [0, 0, 0];
+  for (let k = 0; k < 3; k++) {
+    const d = v[9 * t + 3 * k], a = v[9 * t + 3 * k + 1], b = v[9 * t + 3 * k + 2];
+    u[k] = a * cp + b * sp; x[k] = -a * sp + b * cp - Y; y[k] = d - Z;
+  }
+  const R2 = R * R;
+  let best = -Infinity;   // küre MERKEZİ yüksekliği
+  for (let k = 0; k < 3; k++) {
+    const r2 = x[k] * x[k] + y[k] * y[k];
+    if (r2 <= R2) { const c = u[k] + Math.sqrt(R2 - r2); if (c > best) best = c; }
+    // kenar: c(t) = u(t) + sqrt(R² − |p(t)|²), içbükey → türev sıfırı (aralığa kırpılmış)
+    const j = (k + 1) % 3, ex = x[j] - x[k], ey = y[j] - y[k], eu = u[j] - u[k];
+    const A = ex * ex + ey * ey; if (A < 1e-18) continue;
+    const Bh = x[k] * ex + y[k] * ey;              // |p(t)|² = A t² + 2 Bh t + r2
+    const dmin2 = r2 - Bh * Bh / A, K = R2 - dmin2;
+    if (K <= 0) continue;
+    const half = Math.sqrt(K / A), tm = -Bh / A;   // |p|² ≤ R² aralığı: tm ± half
+    const lo = Math.max(0, tm - half), hi = Math.min(1, tm + half);
+    if (lo > hi) continue;
+    const sOpt = eu * Math.sqrt(K * A / (A + eu * eu));   // s = A t + Bh
+    const tt = Math.min(hi, Math.max(lo, (sOpt - Bh) / A));
+    const q = R2 - (A * tt * tt + 2 * Bh * tt + r2);
+    const c = u[k] + eu * tt + Math.sqrt(Math.max(0, q)); if (c > best) best = c;
+  }
+  const x1 = x[1] - x[0], y1 = y[1] - y[0], x2 = x[2] - x[0], y2 = y[2] - y[0];
+  const det = x1 * y2 - x2 * y1;
+  if (Math.abs(det) > 1e-12) {
+    const u1 = u[1] - u[0], u2 = u[2] - u[0];
+    const gx = (u1 * y2 - u2 * y1) / det, gy = (x1 * u2 - x2 * u1) / det;
+    const L = Math.sqrt(1 + gx * gx + gy * gy);
+    const px = R * gx / L, py = R * gy / L;          // teğet noktası (xy)
+    const qx = px - x[0], qy = py - y[0];
+    const l1 = (qx * y2 - x2 * qy) / det, l2 = (x1 * qy - qx * y1) / det;
+    if (l1 >= -1e-9 && l2 >= -1e-9 && l1 + l2 <= 1 + 1e-9) {
+      const c = u[0] + gx * (0 - x[0]) + gy * (0 - y[0]) + R * L; if (c > best) best = c;
+    }
+  }
+  return best === -Infinity ? best : best - R;
+}
+
 /** Disk altındaki en yüksek nokta: takım ekseni φ = −C açısında, merkez (Y, Z), yarıçap R.
  *  Dönüş: { h: radyal yükseklik (X/2), disk altında yüzey yoksa −∞; sel: diskin altında seçili yüzey var mı } */
-export function dropAt(T, B, C, Y, Z, R) {
+export function dropAt(T, B, C, Y, Z, R, ball = false) {
   const phi = -C * DEG, cp = Math.cos(phi), sp = Math.sin(phi);
   let best = -Infinity, hitSel = false;
   const iz0 = Math.max(0, Math.floor((Z - R - B.zmin) / B.zb)), iz1 = Math.min(B.nz - 1, Math.floor((Z + R - B.zmin) / B.zb));
@@ -174,7 +223,7 @@ export function dropAt(T, B, C, Y, Z, R) {
           if (Math.min(v[o], v[o + 3], v[o + 6]) > Z + R || Math.max(v[o], v[o + 3], v[o + 6]) < Z - R) continue;
           const umax = Math.max(v[o + 1] * cp + v[o + 2] * sp, v[o + 4] * cp + v[o + 5] * sp, v[o + 7] * cp + v[o + 8] * sp);
           if (umax <= best && !(T.sel[t] && !hitSel)) continue;
-          const h = triDiskMax(v, t, cp, sp, Y, Z, R);
+          const h = ball ? triBallMax(v, t, cp, sp, Y, Z, R) : triDiskMax(v, t, cp, sp, Y, Z, R);
           if (h === -Infinity) continue;
           if (T.sel[t]) hitSel = true;
           if (h > best) best = h;
@@ -193,7 +242,14 @@ export function selRegion(cl) {
     if (!cl.sel[i]) continue;
     if (cl.d[i] < z0) z0 = cl.d[i]; if (cl.d[i] > z1) z1 = cl.d[i];
     const r = Math.hypot(cl.a[i], cl.b[i]); if (r > rmax) rmax = r;
-    if (r < 1e-3) continue;
+  }
+  // eksene çok yakın noktalar (r < 0.2·rmax) C aralığını belirlemez: orada her açı aynı noktaya yakındır,
+  // yüzeyi tam tur gösterip bütün çevreyi taratıyordu (ör. eksenden geçen konik geçiş yüzeyi)
+  const rMin = Math.max(1e-3, 0.2 * rmax);
+  for (let i = 0; i < cl.n; i++) {
+    if (!cl.sel[i]) continue;
+    const r = Math.hypot(cl.a[i], cl.b[i]);
+    if (r < rMin) continue;
     let c = -Math.atan2(cl.b[i], cl.a[i]) / DEG; c = ((c % 360) + 360) % 360;
     bins[Math.floor(c) % 360] = 1;
   }
@@ -224,10 +280,11 @@ export function heightMap(cl, B, reg, R, Y, opts = {}) {
   const nz = Math.max(2, Math.ceil((zb - za) / dz) + 1), nc = Math.max(2, Math.ceil((cb - ca) / dc) + 1);
   const H = new Float32Array(nz * nc), S = new Uint8Array(nz * nc);
   for (let i = 0; i < nz; i++) {
+    report(i / nz, 'Yükseklik haritası');
     const z = za + (zb - za) * i / (nz - 1);
     for (let j = 0; j < nc; j++) {
       const c = ca + (cb - ca) * j / (nc - 1);
-      const r = dropAt(cl, B, c, Y, z, R);
+      const r = dropAt(cl, B, c, Y, z, R, !!opts.ball);
       H[i * nc + j] = r.h; S[i * nc + j] = r.sel ? 1 : 0;
     }
   }
@@ -245,6 +302,7 @@ export function heightMap(cl, B, reg, R, Y, opts = {}) {
     const i = Math.round((z - za) / (zb - za) * (nz - 1)), j = Math.round((c - ca) / (cb - ca) * (nc - 1));
     return i >= 0 && i < nz && j >= 0 && j < nc && S[i * nc + j] === 1;
   };
+  report(1);
   return { za, zb, ca, cb, nz, nc, dz, dc, H, S, at, selAt };
 }
 
@@ -287,6 +345,53 @@ export function strategyPaths(HM, reg, strategy, stepMm) {
   return paths;
 }
 
+/** Seçili üçgenler eksene paralel tek bir düzlem mi (yan kesmeye uygun)? Parça çerçevesi [d, a, b].
+ *  Dönüş: { th (rad, düzlem normalinin açısı), c (eksenden uzaklık), z0, z1 } ya da null. */
+export function axialPlane(T, tolDeg = 0.5) {
+  let nx = 0, ny = 0, nz = 0, cnt = 0, z0 = Infinity, z1 = -Infinity;
+  const v = T.v, list = [];
+  for (let t = 0; t < T.n; t++) {
+    if (!T.sel[t]) continue;
+    const o = 9 * t;
+    const ux = v[o + 3] - v[o], uy = v[o + 4] - v[o + 1], uz = v[o + 5] - v[o + 2];
+    const wx = v[o + 6] - v[o], wy = v[o + 7] - v[o + 1], wz = v[o + 8] - v[o + 2];
+    const n = [uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx], L = Math.hypot(...n);
+    if (L < 1e-12) continue;
+    list.push([n[0] / L, n[1] / L, n[2] / L, o]);
+    for (const k of [0, 3, 6]) { z0 = Math.min(z0, v[o + k]); z1 = Math.max(z1, v[o + k]); }
+  }
+  if (!list.length) return null;
+  // yön birliği (üçgen sarımı karışık olabilir): ilk normale göre işaret
+  const [ax, ay, az] = list[0];
+  for (const [x, y, z] of list) { const sg = x * ax + y * ay + z * az < 0 ? -1 : 1; nx += sg * x; ny += sg * y; nz += sg * z; cnt++; }
+  const L = Math.hypot(nx, ny, nz); nx /= L; ny /= L; nz /= L;
+  if (Math.abs(nx) > Math.sin(tolDeg * DEG)) return null;                      // eksene paralel değil
+  for (const [x, y, z] of list) if (Math.abs(x * nx + y * ny + z * nz) < Math.cos(tolDeg * DEG)) return null;   // düzlem değil
+  let c = 0, n = 0;
+  for (const [, , , o] of list) for (const k of [0, 3, 6]) { c += v[o + k + 1] * ny + v[o + k + 2] * nz; n++; }
+  c /= n;
+  for (const [, , , o] of list) for (const k of [0, 3, 6]) if (Math.abs(v[o + k + 1] * ny + v[o + k + 2] * nz - c) > 0.005) return null;
+  if (c < 0) { c = -c; ny = -ny; nz = -nz; }
+  return { th: Math.atan2(nz, ny), c, z0, z1 };
+}
+
+/** Yan kesme (flank): eksene paralel düzlem, takım ekseni düzleme paralel (sabit C), takım yan yüzü düzlemi keser.
+ *  Takım θ = th − 90° yönünden gelir (tool at C cuts θ = −C → C = 90° − th), Y = c + R (+ pay), uç eksenin ötesine iner.
+ *  Bütün parça yüzeyi kontrol edilir: takım kesitinin içine düşen seçilmemiş yüzey noktası varsa null (oyma olur). */
+function flankPlan(cl, pl, R, leave, front, back, appr) {
+  const s0 = pl.c + R + leave;
+  const cs = Math.cos(pl.th), sn = Math.sin(pl.th);
+  const za = pl.z0 <= front + 0.01 ? pl.z0 - R - appr : pl.z0;
+  const zb = pl.z1 >= back - 0.01 ? pl.z1 + R + appr : pl.z1;
+  for (let i = 0; i < cl.n; i++) {
+    const s = cl.a[i] * cs + cl.b[i] * sn;          // düzlem normali boyunca uzaklık (yanal)
+    if (s <= pl.c + leave + 0.005) continue;
+    const z = cl.d[i], dz = z < za ? za - z : z > zb ? z - zb : 0;
+    if ((s - s0) ** 2 + dz * dz < (R - 0.005) ** 2) return null;
+  }
+  return { s0, za, zb, C: 90 - pl.th / DEG };
+}
+
 /** Ardışık doğrusal noktaları seyrelt (tolerans içinde) */
 function simplify(pts, tol = 0.004) {
   if (pts.length < 3) return pts;
@@ -319,32 +424,22 @@ export function genSimMill(prog, ctx, op, tool, H) {
   const R = tool.dia / 2, Y = +p.y || 0;
   const leave = Math.max(0, +p.stockLeave || 0), fin = Math.max(0, +p.finishAllow || 0);
   const ap = Math.max(0.02, +p.ap || 0.5), appr = Math.max(0.2, +(p.approach ?? 1) || 0);
-  const stepMm = Math.max(0.02, (+p.stepover || 0.3) * tool.dia);
-  const tp = (q) => H.toPart(part.fixture, q);
-  const reg = selRegion(surfaceCloud(part.mesh, tp, p.faceIds, 0.12, 150000));
-  if (!reg) throw new Error(`${name}: seçili yüzeyler modelde bulunamadı`);
-  const T = surfaceTris(part.mesh, tp, p.faceIds);
-  const B = bucket(T);
-  const HM = heightMap(T, B, reg, R, Y, { zExt: 0 });
-  const strategy = p.strategy || 'parallelZ';
+  if (p.strategy === 'flank') return genFlank(prog, ctx, op, tool, H, { R, leave, fin, ap, appr });
+  const g = simMillGeom(part, p, tool, (q) => H.toPart(part.fixture, q), name);
+  const { reg, strategy } = g;
+  // 360° kaydırma yalnız tam tur bölgede (sürekli dönüş); yüzeylerin kendi C aralıklarında mutlak C sınırlı kalır
+  const wrapC = (g.regions || [reg]).some(r => r.full);
   if (strategy === 'spiral' && !reg.full) prog.comment('SARMAL ICIN TAM TUR YUZEY GEREKIR - CEVRESEL');
-  const paths = strategyPaths(HM, reg, strategy, stepMm);
-  if (!paths.length) throw new Error(`${name}: bölge takım için çok dar`);
   // başlangıç stok yüzeyi: tornalanmış profil (takım genişliğinde en büyük) — kaba katlar buradan iner
   // önce tornalama yoksa stok çubuk çapındadır
   const ops = ctx.project.ops || [], me = ops.indexOf(op);
   const turned = ops.some((o, k) => o.enabled !== false && k < (me < 0 ? ops.length : me) && ['rough', 'finish'].includes(o.type));
   const rS = (z) => turned ? ctx.rAt(z) : ctx.barR;
   const top = (z) => { let m = 0; for (let t = -R; t <= R + 1e-9; t += Math.max(0.05, R / 6)) m = Math.max(m, rS(z + t)); return m; };
-  let topMax = 0; for (let z = HM.za - R; z <= HM.zb + R; z += 0.1) topMax = Math.max(topMax, rS(z));
+  let topMax = 0; for (let z = g.za - R; z <= g.zb + R; z += 0.1) topMax = Math.max(topMax, rS(z));
   const xUp = r3(2 * (topMax + appr));
-  // her yol noktasında son (bitiş) yüksekliği
-  const P = paths.map(path => path.map(q => {
-    const hh = HM.at(q.c, q.z);
-    // yükseklik yoksa (disk altında yüzey yok) asla 0 sayılmaz: hava; seçili bölgedeyse hata
-    if (!Number.isFinite(hh) && HM.selAt(q.c, q.z)) throw new Error(`${name}: C${r3(q.c)} Z${r3(q.z)} konumunda model yüzeyi bulunamadı — model kapalı değil ya da seçim hatalı`);
-    return { c: q.c, z: q.z, hf: Number.isFinite(hh) ? hh + leave : NaN, top: top(q.z) };
-  }));
+  // her yol noktasında son (bitiş) yüksekliği (geometri aşaması önbellekten gelebilir: hh/hr ham yükseklik)
+  const P = g.paths.map(path => path.map(q => ({ c: q.c, z: q.z, hf: Number.isFinite(q.hh) ? q.hh + leave : NaN, hr: Number.isFinite(q.hr) ? q.hr + leave + fin : NaN, top: top(q.z) })));
   // katlar: üstten ap kadar, finiş payında dur; sonra finiş pasosu (p.finishPass false ise yalnız kaba)
   let maxDepth = 0;
   for (const path of P) for (const q of path) if (Number.isFinite(q.hf)) maxDepth = Math.max(maxDepth, q.top - (q.hf + fin));
@@ -374,7 +469,7 @@ export function genSimMill(prog, ctx, op, tool, H) {
     for (const path of P) {
       const pts = path.map(q => {
         if (!Number.isFinite(q.hf)) return { c: q.c, z: q.z, x: 2 * q.top, air: true };
-        const floor = q.hf + pass.off;
+        const floor = pass.off > 0 && Number.isFinite(q.hr) ? Math.max(q.hr, q.hf) : q.hf + pass.off;
         const lv = pass.dl === Infinity ? floor : Math.max(floor, q.top - pass.dl);
         return { c: q.c, z: q.z, x: 2 * lv, air: !pass.finish && lv >= q.top - 1e-3 };
       });
@@ -384,7 +479,7 @@ export function genSimMill(prog, ctx, op, tool, H) {
         if (!seg.length) return;
         let s = simplify(seg);
         // C'yi son konuma en yakın 360° katına kaydır (aynı geometri; gereksiz geri sarma yok)
-        if (cur) { const k = 360 * Math.round((cur.C - s[0].c) / 360); if (k) s = s.map(q => ({ ...q, c: q.c + k })); }
+        if (cur && wrapC) { const k = 360 * Math.round((cur.C - s[0].c) / 360); if (k) s = s.map(q => ({ ...q, c: q.c + k })); }
         emit({ x: xUp, z: s[0].z, c: s[0].c }, true);
         emit({ x: s[0].x + 2 * appr, z: s[0].z, c: s[0].c }, true);
         emit(s[0], false);
@@ -400,4 +495,143 @@ export function genSimMill(prog, ctx, op, tool, H) {
   // Sarmal/tam tur yollarında C sürekli artar (tur başına +360); endLive C0'a döner (geri sarma = son C kadar,
   // hızlı harekette). Kısa geri sarma için post tarafında C ekseni sıfırlama kodu gerekir (postta yok).
   H.endLive(prog, ctx);
+  report(1, 'Takım yolu');
+}
+
+/** Yan kesme işlemi: her seçili düzlem yüzeyi için sabit C, Y = c + R, X eksenin ötesinde, Z boyunca;
+ *  yanal katlar ap kadar (dıştan içe), son paso finiş. Düzlem olmayan / oyma yapacak yüzey → hata (başka strateji). */
+function genFlank(prog, ctx, op, tool, H, { R, leave, fin, ap, appr }) {
+  const p = op.params, name = op.name, part = ctx.part;
+  const toP = (q) => H.toPart(part.fixture, q);
+  const cl = surfaceCloud(part.mesh, toP, [], 0.08, 400000);
+  let front = Infinity, back = -Infinity;
+  for (let i = 0; i < cl.n; i++) { if (cl.d[i] < front) front = cl.d[i]; if (cl.d[i] > back) back = cl.d[i]; }
+  const top = ctx.barR;
+  const plans = p.faceIds.map(f => {
+    const pl = axialPlane(surfaceTris(part.mesh, toP, [f]));
+    if (!pl) throw new Error(`${name}: yüzey ${f} eksene paralel düzlem değil — yan kesme yalnız düz kiriş yüzeylerde; Z/C taraması seçin`);
+    const fp = flankPlan(cl, pl, R, leave, front, back, appr);
+    if (!fp) throw new Error(`${name}: yüzey ${f} yan kesmede komşu yüzeyi oyar — Z/C taraması seçin`);
+    return { f, pl, ...fp };
+  });
+  const { feed } = H.liveData(ctx, tool);
+  const ff = Math.max(5, +p.feed || feed);
+  const xUp = r3(2 * (top + appr));
+  H.startLive(prog, ctx, tool, r3(plans[0].C));
+  prog.comment(`SIMULTANE YAN KESME (FLANK) - YUZEY ${plans.length}`);
+  for (const pl of plans) {
+    // takım ucu: düzlem şeridindeki en uzak malzemenin ötesi (u ≥ h bütün kirişi kapsar)
+    const h = -(Math.sqrt(Math.max(0, top * top - pl.pl.c * pl.pl.c)) + appr);
+    const sTop = top + R;   // bu Y'de takım malzemeye değmez
+    const fins = pl.s0, rough = pl.s0 + fin;
+    const levels = [];
+    for (let s = sTop - ap; s > rough + 1e-6; s -= ap) levels.push(s);
+    levels.push(rough);
+    if (fin > 0 && p.finishPass !== false) levels.push(fins);
+    const C = r3(pl.C);
+    prog.comment(`YUZEY ${pl.f} DUZ KIRIS C${C} MESAFE ${r3(pl.pl.c)}`);
+    for (const s of levels) {
+      prog.rapid({ X: xUp, C });
+      prog.rapid({ Y: r3(s), Z: r3(pl.za) });
+      // parça önünden/arkasından girişte hızlı iniş; yüzey parça içinde başlıyorsa X ile ilerlemede dalınır
+      if (pl.za + R < front || pl.za - R > back) prog.rapid({ X: r3(2 * h) });
+      else prog.line({ X: r3(2 * h), Y: r3(s), Z: r3(pl.za), C }, ff);
+      prog.line({ X: r3(2 * h), Y: r3(s), Z: r3(pl.zb), C }, ff);
+      prog.rapid({ X: xUp });
+    }
+  }
+  prog.rapid({ X: xUp }); prog.rapid({ Y: 0 });
+  H.endLive(prog, ctx);
+  report(1, 'Takım yolu');
+}
+
+// ---------------------------------------------------------------- geometri aşaması + önbellek
+// Ağır kısım (nokta bulutu, üçgenler, yükseklik haritaları, yol noktaları) yalnız geometriye ve şu girdilere bağlıdır:
+// ağ içeriği, fixture, faceIds, strateji, yanal adım × D, takım R, küre uçlu mu, üst ölçü, finiş payı, Y.
+// Sihirbazın "Hesapla" sonucu (worker) bu önbelleğe konur; runPipeline aynı anahtarla yeniden hesaplamaz.
+const GEOM_CACHE = new Map(), CACHE_MAX = 8;
+const meshHashes = new WeakMap();
+
+function fnv(h, x) { return Math.imul(h ^ x, 16777619) >>> 0; }
+/** Ağ içeriğinin kararlı özeti (konum + indis + yüz kimliği baytları); nesne başına bir kez hesaplanır */
+export function meshHash(mesh) {
+  if (!mesh) return '0';
+  let v = meshHashes.get(mesh);
+  if (v) return v;
+  let h = 2166136261;
+  for (const arr of [mesh.positions, mesh.indices, mesh.faceOf]) {
+    if (!arr) { h = fnv(h, 0); continue; }
+    const u = new Uint32Array(arr.buffer, arr.byteOffset, (arr.byteLength >> 2));
+    h = fnv(h, u.length);
+    for (let i = 0; i < u.length; i++) h = fnv(h, u[i]);
+  }
+  v = h.toString(36) + ':' + (mesh.positions?.length || 0);
+  meshHashes.set(mesh, v);
+  return v;
+}
+
+/** Geometri aşamasının önbellek anahtarı */
+export function simMillGeomKey(part, p, tool) {
+  const R = tool.dia / 2;
+  return JSON.stringify([meshHash(part.mesh), part.fixture ?? null, (p.faceIds || []).map(Number),
+    p.strategy || 'parallelZ', Math.max(0.02, (+p.stepover || 0.3) * tool.dia), R, isBallMill(tool),
+    Math.max(0, +p.stockLeave || 0), Math.max(0, +p.finishAllow || 0), +p.y || 0]);
+}
+export function simMillCacheGet(key) {
+  const v = GEOM_CACHE.get(key);
+  if (v) { GEOM_CACHE.delete(key); GEOM_CACHE.set(key, v); }
+  return v || null;
+}
+export function simMillCachePut(key, value) {
+  if (!key || !value) return;
+  GEOM_CACHE.delete(key); GEOM_CACHE.set(key, value);
+  while (GEOM_CACHE.size > CACHE_MAX) GEOM_CACHE.delete(GEOM_CACHE.keys().next().value);
+}
+export function simMillCacheClear() { GEOM_CACHE.clear(); }
+
+/** Geometri aşaması: { key, reg, strategy, za, zb, paths: [[{c, z, hh, hr}]] } (hh/hr: üst ölçüsüz ham yükseklik).
+ *  Önbellekte varsa doğrudan döner. Hata (yüzey yok vb.) önbelleğe girmez. */
+export function simMillGeom(part, p, tool, toPartFn, name = 'Simültane') {
+  const key = simMillGeomKey(part, p, tool);
+  const hit = simMillCacheGet(key);
+  if (hit) { report(0.9, 'Takım yolu (önbellek)'); return hit; }
+  const R = tool.dia / 2, Y = +p.y || 0;
+  const leave = Math.max(0, +p.stockLeave || 0), fin = Math.max(0, +p.finishAllow || 0);
+  const stepMm = Math.max(0.02, (+p.stepover || 0.3) * tool.dia);
+  const reg = phase(0, 0.1, () => selRegion(surfaceCloud(part.mesh, toPartFn, p.faceIds, 0.12, 150000)));
+  if (!reg) throw new Error(`${name}: seçili yüzeyler modelde bulunamadı`);
+  const T = surfaceTris(part.mesh, toPartFn, p.faceIds);
+  const B = bucket(T);
+  // küre uçlu: üst ölçü/finiş payı küre yarıçapına eklenir (gerçek ofset yüzey); X = küre tepesi (takım boyu ucu)
+  const ball = isBallMill(tool);
+  const twoMaps = ball && fin > 0;
+  const strategy = p.strategy || 'parallelZ';
+  // birleşik seçim tam tur görünse de yüzeyler tek tek dar C aralığındaysa her yüzey kendi aralığında işlenir
+  // (tüm çevreyi taramak yerine). Kontrol yüzeyi yine bütün parçadır (B), yalnız seçim maskesi yüzeye özgüdür.
+  let groups = [{ reg, T }];
+  if (reg.full && (p.faceIds || []).length > 1) {
+    const per = p.faceIds.map(f => ({ reg: selRegion(surfaceCloud(part.mesh, toPartFn, [f], 0.12, 150000)), T: surfaceTris(part.mesh, toPartFn, [f]) })).filter(x => x.reg);
+    if (per.length && per.some(x => !x.reg.full)) groups = per;
+  }
+  const paths = [];
+  let za = Infinity, zb = -Infinity;
+  groups.forEach((gr, gi) => {
+    const f0 = 0.12 + 0.76 * gi / groups.length, f1 = 0.12 + 0.76 * (gi + 1) / groups.length, fm = twoMaps ? (f0 + f1) / 2 : f1;
+    const HM = phase(f0, fm, () => heightMap(gr.T, B, gr.reg, ball ? R + leave : R, Y, { zExt: 0, ball }));
+    const HMr = twoMaps ? phase(fm, f1, () => heightMap(gr.T, B, gr.reg, R + leave + fin, Y, { zExt: 0, ball })) : null;
+    const raw = strategyPaths(HM, gr.reg, strategy, stepMm);
+    za = Math.min(za, HM.za); zb = Math.max(zb, HM.zb);
+    for (const path of raw) paths.push(path.map(q => {
+      const hh = HM.at(q.c, q.z);
+      // yükseklik yoksa (disk altında yüzey yok) asla 0 sayılmaz: hava; seçili bölgedeyse hata
+      if (!Number.isFinite(hh) && HM.selAt(q.c, q.z)) throw new Error(`${name}: C${r3(q.c)} Z${r3(q.z)} konumunda model yüzeyi bulunamadı — model kapalı değil ya da seçim hatalı`);
+      const hr = HMr ? HMr.at(q.c, q.z) : NaN;
+      return { c: q.c, z: q.z, hh, hr };
+    }));
+  });
+  if (!paths.length) throw new Error(`${name}: bölge takım için çok dar`);
+  report(0.9, 'Takım yolu');
+  const value = { key, reg, regions: groups.map(gr => gr.reg), strategy, za, zb, paths };
+  simMillCachePut(key, value);
+  return value;
 }

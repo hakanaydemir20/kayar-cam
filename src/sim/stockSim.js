@@ -1,13 +1,14 @@
 // Stok simülasyonu: silindirik yükseklik haritası r(d, θ) + eksenel delik profili rin(d).
 // d = parça ön alnından mesafe (mm). θ parça çerçevesinde açı (0 = +y, artış +z yönüne).
 // Yorumlanmış G-kod hareketleri zaman sırasında uygulanır; G0 ile malzemeye temas çarpışma sayılır.
-import { insertLowerTable } from '../tools/toolLibrary.js';
+import { insertLowerTable, isBallMill } from '../tools/toolLibrary.js';
 import { movePoint } from './interpreter.js';
 import { poseOf } from './pose.js';
 import { Collider } from './collision.js';
 import { engraveStrokes } from '../ops/generators.js';
 import { surfaceCloud, selRegion } from '../ops/simMill.js';
 import { toPart } from '../cad/featureRecog.js';
+import { report, phase } from '../util/progress.js';
 
 const DEG = Math.PI / 180;
 
@@ -25,7 +26,21 @@ export class Stock {
   reinit() {
     this.r.fill(this.R); this.rin.fill(0); this.rowMax.fill(this.R);
     if (this.crash) this.crash.fill(0);
+    if (this.hLo) this.hLo.fill(Infinity);
+    this.holes = []; this.holesVersion = (this.holesVersion || 0) + 1;
     this.version++; this.rowVersion.fill(this.version);
+  }
+  /** Radyal delik kaydı (görüntü için analitik delik): d ekseni konumu, phi açı, s0 yanal kaçıklık, R yarıçap, h uç yüksekliği.
+   *  Aynı eksendeki tekrar dalmalar birleşir (en derin uç tutulur). */
+  addHole(d, phi, s0, R, h, tipSlope) {
+    const H = this.holes || (this.holes = []);
+    const tw = 2 * Math.PI;
+    const p = ((phi % tw) + tw) % tw;
+    const e = H.find(o => Math.abs(o.d - d) < 0.02 && Math.abs(o.s0 - s0) < 0.02 && Math.abs(o.R - R) < 1e-3 && Math.min(Math.abs(o.phi - p), tw - Math.abs(o.phi - p)) < 0.01);
+    if (e) { if (h < e.h - 1e-4) { e.h = h; this.holesVersion = (this.holesVersion || 0) + 1; } return; }
+    if (H.length >= 24) return;
+    H.push({ d, phi: p, s0, R, h, tipSlope: tipSlope || 0 });
+    this.holesVersion = (this.holesVersion || 0) + 1;
   }
   get dMax() { return this.dMin + (this.nz - 1) * this.dz; }
   dAt(i) { return this.dMin + i * this.dz; }
@@ -35,9 +50,11 @@ export class Stock {
     Object.assign(s, this);
     s.r = this.r.slice(); s.rin = this.rin.slice(); s.rowMax = this.rowMax.slice(); s.rowVersion = this.rowVersion.slice();
     if (this.crash) s.crash = this.crash.slice();
+    if (this.hLo) { s.hLo = this.hLo.slice(); s.hHi = this.hHi.slice(); }
+    s.holes = (this.holes || []).map(o => ({ ...o }));
     return s;
   }
-  copyFrom(o) { this.r.set(o.r); this.rin.set(o.rin); this.rowMax.set(o.rowMax); if (o.crash) (this.crash ||= new Uint8Array(this.r.length)).set(o.crash); else if (this.crash) this.crash.fill(0); this.version++; }
+  copyFrom(o) { this.r.set(o.r); this.rin.set(o.rin); this.rowMax.set(o.rowMax); if (o.crash) (this.crash ||= new Uint8Array(this.r.length)).set(o.crash); else if (this.crash) this.crash.fill(0); if (o.hLo) { (this.hLo ||= new Float32Array(this.r.length)).set(o.hLo); (this.hHi ||= new Float32Array(this.r.length)).set(o.hHi); } else if (this.hLo) this.hLo.fill(Infinity); this.holes = (o.holes || []).map(q => ({ ...q })); this.holesVersion = (this.holesVersion || 0) + 1; this.version++; }
   /** Çarpışma kesiği: istenmeyen temas eden gövde malzemeyi rCap'e kadar keser, hücreler “çarpışma” işaretlenir.
    *  ring: iş mili dönüyor (bütün çevre); değilse yalnız [thc ± half] açısı (parça çerçevesi, radyan). */
   crashCut(i0, i1, rCap, ring, thc = 0, half = Math.PI) {
@@ -146,46 +163,127 @@ export class Stock {
     if (removed > 0) { for (const i of rows) this.recomputeRow(i); this.markDirty(i0, i1); }
     return removed;
   }
-  /** Radyal tahrikli takım (part açısı phi, radyan). bottom(rho) → takım alt yüzeyinin eksenden yüksekliği */
-  applyRadial(phi, h, s0, z0, Rt, bottomSlope) {
-    let removed = 0;
+  /** Hücre (ışın) kesimi: [lo, hi] aralığı kaldırılır; hi = Infinity → yüzeye ulaşır (r iner).
+   *  İçte kalan kesim hücre başına tek boşluk [hLo, hHi] olarak saklanır; eksenden (veya iç çaptan) başlayan boşluk
+   *  görüntüde iç yüzeydir (çapraz delik, eksenden geçen freze). Dönüş: kaldırılan dış yükseklik (≥0) ya da −1 (değişiklik yok). */
+  cutCell(k, lo, hi) {
+    const r = this.r[k];
+    if (lo >= r - 1e-4) return -1;
+    if (hi === Infinity || hi >= r - 1e-6) {
+      let nr = Math.max(0, lo);
+      // yeni yüzey eski boşluğa değiyorsa boşlukla birleşir
+      if (this.hLo && this.hLo[k] !== Infinity && this.hLo[k] < nr && this.hHi[k] >= nr - 1e-4) nr = this.hLo[k];
+      if (this.hLo && this.hLo[k] !== Infinity && this.hLo[k] >= nr - 1e-4) this.hLo[k] = Infinity;
+      // iç yüzeyden başlayan boşluk ile yeni yüzey arasında malzeme kalmadıysa hücre boş
+      if (this.hLo && this.hLo[k] !== Infinity && this.hLo[k] <= 1e-3 && this.hHi[k] >= nr - 1e-4) { nr = 0; this.hLo[k] = Infinity; }
+      this.r[k] = nr;
+      return r - nr;
+    }
+    if (!this.hLo) { this.hLo = new Float32Array(this.r.length).fill(Infinity); this.hHi = new Float32Array(this.r.length); }
+    const a = this.hLo[k], b = this.hHi[k];
+    if (a === Infinity) { this.hLo[k] = lo; this.hHi[k] = hi; }
+    else if (lo <= b + 1e-4 && hi >= a - 1e-4) { this.hLo[k] = Math.min(a, lo); this.hHi[k] = Math.max(b, hi); }
+    else if (lo <= 1e-3 || hi - lo > b - a) { this.hLo[k] = lo; this.hHi[k] = hi; }   // eksenden başlayan ya da daha büyük boşluk öncelikli
+    else return -1;
+    return 0;
+  }
+  /** Görüntü için hücrenin iç yarıçapı: eksenel delik (rin) ya da eksenden başlayan boşluğun dış sınırı */
+  cellInner(i, j) {
+    const rin = this.rin[i];
+    if (!this.hLo) return rin;
+    const k = i * this.nth + j, a = this.hLo[k];
+    return a !== Infinity && a <= rin + 0.02 ? Math.max(rin, this.hHi[k]) : rin;
+  }  /** Radyal tahrikli takım (part açısı phi, radyan). bottom(rho) → takım alt yüzeyinin eksenden yüksekliği */
+  applyRadial(phi, h, s0, z0, Rt, bottomSlope, ball = false) {
+    let removed = 0, dirty = false;
     const i0 = Math.max(0, this.idx(z0 - Rt)), i1 = Math.min(this.nz - 1, this.idx(z0 + Rt));
     const dth = 2 * Math.PI / this.nth;
     // hızlı eleme: takım alt noktası bu satırlardaki en büyük yarıçapın üstündeyse kesim yok
     let mx = 0;
     for (let i = i0; i <= i1; i++) if (this.rowMax[i] > mx) mx = this.rowMax[i];
     if (h >= mx - 1e-4) return 0;
+    if (!ball && !bottomSlope) return this.applyRadialFlat(phi, h, s0, z0, Rt, i0, i1);
     // açısal pencere: |r sinΔ| ≤ |s0| + Rt ve r cosΔ > h
+    // takım ucu eksenin öbür tarafına geçtiyse (h < 0) bütün çevre etkilenebilir
     let half = Math.PI / 2;
     if (h > 0.05) half = Math.min(Math.PI / 2, Math.asin(Math.min(1, (Math.abs(s0) + Rt) / h)) + 2 * dth);
-    const jc = Math.round(phi / dth), jw = Math.ceil(half / dth);
+    else if (h < 0) half = Math.PI;
+    const jc = Math.round(phi / dth), jw = Math.min(Math.ceil(half / dth), Math.floor(this.nth / 2));
     for (let i = i0; i <= i1; i++) {
       const dd = this.dAt(i) - z0;
       if (Math.abs(dd) > Rt) continue;
       if (this.rowMax[i] <= h) continue;
       const o = i * this.nth;
+      const w = Math.sqrt(Math.max(0, Rt * Rt - dd * dd));   // bu satırda takımın yanal yarı genişliği
       let touched = false;
-      for (let q = -jw; q <= jw; q++) {
+      const qs = jw * 2 + 1 > this.nth ? this.nth : jw * 2 + 1;
+      for (let qq = 0; qq < qs; qq++) {
+        const q = qq - jw;
         const j = ((jc + q) % this.nth + this.nth) % this.nth;
         let D = j * dth - phi;
         D = Math.atan2(Math.sin(D), Math.cos(D));
-        const cs = Math.cos(D);
-        if (cs <= 0.02) continue;
+        const cs = Math.cos(D), sn = Math.sin(D);
         const r = this.r[o + j];
-        const s = r * Math.sin(D);
-        const rho2 = (s - s0) ** 2 + dd * dd;
-        if (rho2 > Rt * Rt) continue;
-        const hb = h + Math.sqrt(rho2) * bottomSlope;
-        if (r * cs > hb + 1e-4) {
-          const nr = Math.max(0, hb / cs);
-          removed = Math.max(removed, r - nr);
-          this.r[o + j] = nr;
-          touched = true;
-        }
+        if (r <= 0) continue;
+        // ışın noktaları P(t) = t·(cosD, sinD), t ∈ [0, r]. Takım: yanal |t·sinD − s0| ≤ w ve eksenel t·cosD ≥ alt yüzey.
+        // küre / konik uç: alt yüzey ışın ucundaki yanal uzaklıkla (önceki yaklaşım)
+        const rho2 = (r * sn - s0) ** 2 + dd * dd;
+        const hb = ball ? h + Rt - Math.sqrt(Math.max(0, Rt * Rt - Math.min(rho2, Rt * Rt))) : h + Math.sqrt(Math.min(rho2, Rt * Rt)) * bottomSlope;
+        // yanal aralık
+        let a = 0, b = r;
+        if (Math.abs(sn) < 1e-9) { if (Math.abs(s0) > w) continue; }
+        else { let ta = (s0 - w) / sn, tb = (s0 + w) / sn; if (ta > tb) [ta, tb] = [tb, ta]; a = Math.max(a, ta); b = Math.min(b, tb); }
+        // eksenel aralık (takım +x yönünden sonsuza uzanır)
+        if (Math.abs(cs) < 1e-9) { if (hb > 0) continue; }
+        else if (cs > 0) a = Math.max(a, hb / cs);
+        else b = Math.min(b, hb / cs);
+        if (a >= r - 1e-4 || !(a <= b)) continue;
+        // ışın ucuna ulaşan kesim → yüzey iner; içte kalan kesim → hücre boşluğu (eksenden başlıyorsa görüntüde iç yüzey olur)
+        const rem = this.cutCell(o + j, Math.max(0, a), b >= r - 1e-6 ? Infinity : b);
+        if (rem >= 0) { removed = Math.max(removed, rem); touched = true; dirty = true; }
       }
       if (touched) this.recomputeRow(i);
     }
-    if (removed > 0) this.markDirty(i0, i1);
+    if (dirty) this.markDirty(i0, i1);
+    return removed;
+  }
+  /** Düz uçlu radyal freze, kesin: takım = {u ≥ h, (s − s0)² + dd² ≤ Rt²} (u: takım ekseni yönü, s: yanal).
+   *  Her θ ışını için kesişim aralığı [t1, t2] (kapsül gibi dışbükey); yüzey bu aralıktaysa r = t1.
+   *  Yan kesme (h < 0, takım eksenden geçer) ve Y kaçıklığında düz kiriş verir (r = c / cos). */
+  applyRadialFlat(phi, h, s0, z0, Rt, i0, i1) {
+    let removed = 0, dirty = false;
+    const dth = 2 * Math.PI / this.nth;
+    // dışarıdan dalma (h > 0): yalnız takım yönündeki açısal pencere (u = r·cosΔ ≥ h > 0, |r·sinΔ − s0| ≤ Rt)
+    let jw = this.nth;
+    if (h > 0.05) jw = Math.ceil((Math.min(Math.PI / 2, Math.asin(Math.min(1, (Math.abs(s0) + Rt) / h)) + 2 * dth)) / dth);
+    const jc = Math.round(phi / dth), full = 2 * jw + 1 >= this.nth;
+    for (let i = i0; i <= i1; i++) {
+      const dd = this.dAt(i) - z0;
+      if (Math.abs(dd) >= Rt || this.rowMax[i] <= h) continue;
+      const w = Math.sqrt(Rt * Rt - dd * dd), sa = s0 - w, sb = s0 + w;
+      const o = i * this.nth;
+      let touched = false;
+      for (let q = full ? 0 : -jw, qe = full ? this.nth - 1 : jw; q <= qe; q++) {
+        const j = full ? q : ((jc + q) % this.nth + this.nth) % this.nth;
+        const D = j * dth - phi, cs = Math.cos(D), sn = Math.sin(D);
+        let lo = 0, hi = Infinity;
+        // a ≤ k·t ≤ b
+        const band = (k, a, b) => {
+          if (Math.abs(k) < 1e-12) { if (0 < a - 1e-9 || 0 > b + 1e-9) { lo = 1; hi = 0; } return; }
+          let t1 = a / k, t2 = b / k; if (t1 > t2) [t1, t2] = [t2, t1];
+          if (t1 > lo) lo = t1; if (t2 < hi) hi = t2;
+        };
+        band(sn, sa, sb);
+        band(cs, h, Infinity);
+        if (!(lo <= hi)) continue;
+        const k = o + j, r = this.r[k];
+        if (r <= lo + 1e-4) continue;
+        const rem = this.cutCell(k, lo, r <= hi + 1e-4 ? Infinity : hi);
+        if (rem >= 0) { removed = Math.max(removed, rem); touched = true; dirty = true; }
+      }
+      if (touched) this.recomputeRow(i);
+    }
+    if (dirty) this.markDirty(i0, i1);
     return removed;
   }
 }
@@ -227,6 +325,16 @@ function shapeFor(tool) {
 /** Çevre yönünde dilim sayısı: çubuk çevresinde ≈ 0.15 mm adım (çapraz delik ve düzlük kenarları düzgün görünür), 120…360, 8'in katı */
 export function stockNth(barDia) { return Math.min(360, Math.max(120, Math.ceil(Math.PI * (barDia || 20) / 0.15 / 8) * 8)); }
 
+/** Elle G-kod (işlem listesi yok): $2'de G131 yakalamadan ÖNCE G130 (G55) çerçevesinde takımla hareket varsa atölye
+ *  örtüşen çevrimidir — karşı mil arka işlemleri önceki parçaya yapar (gerçek P2 düzeni: arka ops → N100 G131). */
+export function gcodeOverlap(project, sim) {
+  if (project.part?.source !== 'gcode') return false;
+  const ms = sim.paths[1]?.moves || [];
+  const pick = ms.findIndex(m => m.state?.wo === 'G131');
+  if (pick < 0) return false;
+  return ms.slice(0, pick).some(m => m.state?.tool && m.state.wo === 'G55' && (m.kind === 'feed' || m.kind === 'arc'));
+}
+
 export class StockSim {
   constructor(project, sim, opts = {}) {
     this.project = project;
@@ -253,9 +361,9 @@ export class StockSim {
     this.totalTime = Math.max(0, ...sim.paths.map(p => p.totalTime || 0));
     this.collider = opts?.bodies === false ? null : new Collider(project, this);
     // örtüşen çevrim: karşı iş mili çevrim başında önceki parçayı tutar (ön işlemleri bu programın $1'i ile yapılmış)
-    this.overlap = !opts.only && (!!project.sync?.overlap || project.post?.dialect === 'kayar') && !!project.ops.find(o => o.type === 'pickoff' && o.enabled) && sim.paths.length > 1;
+    this.overlap = !opts.only && (!!project.sync?.overlap || project.post?.dialect === 'kayar') && (!!project.ops.find(o => o.type === 'pickoff' && o.enabled) || gcodeOverlap(project, sim)) && sim.paths.length > 1;
     if (this.overlap) {
-      const pre = new StockSim(project, sim, { only: 1, bodies: false }).runAll();
+      const pre = phase(0, 0.35, () => new StockSim(project, sim, { only: 1, bodies: false }).runAll());
       this.prevTemplate = pre.stock.clone();
       this.prev = pre.stock.clone();
     }
@@ -287,6 +395,7 @@ export class StockSim {
     }
     this.pending = still;
     while (this.mi < this.moves.length && (this.moves[this.mi].t0 < t || (this.moves[this.mi].t0 <= t && this.moves[this.mi].t1 <= t))) {
+      if ((this.mi & 63) === 0) report(this.mi / this.moves.length, 'Talaş kaldırma simülasyonu');
       const m = this.moves[this.mi++];
       const f = frac(m);
       this.applyMove(m, 0, f);
@@ -294,7 +403,11 @@ export class StockSim {
     }
     this.t = t;
   }
-  runAll() { this.seek(Infinity); return this; }
+  runAll() {
+    if (this.overlap) phase(0.35, 1, () => this.seek(Infinity)); else this.seek(Infinity);
+    report(1, 'Talaş kaldırma simülasyonu');
+    return this;
+  }
   /** Bitmiş parça ızgarası (Verify): örtüşen çevrimde arka işlemleri bu çevrimde yapılan önceki parça */
   resultStock() { return this.overlap ? this.prev : this.stock; }
   /** kanal için t anındaki hareket (ikili arama) */
@@ -438,7 +551,10 @@ export class StockSim {
       if (tool.unit === 'cross') {
         const phi = -(mp.C || 0) * DEG;
         const slope = tool.type === 'ldrill' ? 1 / Math.tan(((tool.tipAngle || 118) / 2) * DEG) : 0;
-        return S.applyRadial(phi, p.X / 2, p.Y, d, tool.dia / 2, slope);
+        const rem = S.applyRadial(phi, p.X / 2, p.Y, d, tool.dia / 2, slope, isBallMill(tool));
+        // matkap: deliği görüntü için analitik kaydet (uç yarıçap altına indiyse)
+        if (tool.type === 'ldrill' && p.X / 2 < S.R - 1e-3) S.addHole(d, phi, p.Y || 0, tool.dia / 2, p.X / 2, slope);
+        return rem;
       }
       return 0;
     }
@@ -472,7 +588,17 @@ export class StockSim {
       const thB = Math.PI / 2 - (mp.C || 0) * DEG;
       // derinlik: iki uçtan sığ olanı değil, adım boyunca en derin (adımlar küçük)
       const dTip = Math.min(db, this.L - prevP.Z);
-      return S.applyAxialCapsule(S.idx(dTip), S.idx(this.L + this.bs + 0.5), rA * Math.cos(thA), rA * Math.sin(thA), rho * Math.cos(thB), rho * Math.sin(thB), tool.dia / 2);
+      const ay = rA * Math.cos(thA), az = rA * Math.sin(thA), by = rho * Math.cos(thB), bz = rho * Math.sin(thB), Rt = tool.dia / 2;
+      if (!isBallMill(tool)) return S.applyAxialCapsule(S.idx(dTip), S.idx(this.L + this.bs + 0.5), ay, az, by, bz, Rt);
+      // küre uç: uçtan R içindeki satırlarda kesit yarıçapı √(R² − (R − e)²)
+      let rm = 0;
+      const iTip = S.idx(dTip), iBall = S.idx(dTip + Rt);
+      for (let i = iTip; i < iBall; i++) {
+        const e = S.dAt(i) - dTip; if (e < 0) continue;
+        const ri = Math.sqrt(Math.max(0, Rt * Rt - (Rt - e) ** 2));
+        if (ri > 1e-4) rm = Math.max(rm, S.applyAxialCapsule(i, i, ay, az, by, bz, ri));
+      }
+      return Math.max(rm, S.applyAxialCapsule(iBall, S.idx(this.L + this.bs + 0.5), ay, az, by, bz, Rt));
     }
     if (tool.unit === 'back' || tool.unit === 'rear') {
       if (tool.type === 'drill' || tool.type === 'center' || tool.type === 'tap') {
@@ -765,7 +891,7 @@ export function profileR(pts, d) {
 /**
  * Simüle edilen stok ile hedefi karşılaştır. Dönüş: hücre başına durum (0 tamam, 1 fazla kesim, 2 kalan) ve özet
  */
-export function compare(stock, target, L, tolOver = 0.02, tolUnder = 0.03) {
+export function compare(stock, target, L, tolOver = 0.02, tolUnder = 0.03, onCell = null) {
   const n = stock.nz * stock.nth;
   const status = new Uint8Array(n);
   status.fill(3); // ölçüm kapsamı dışında
@@ -808,6 +934,7 @@ export function compare(stock, target, L, tolOver = 0.02, tolUnder = 0.03) {
       const tmn = Number.isNaN(low) ? tmn0 : Math.min(tmn0, low);
       if (s < tmn - tolOver) { status[k] = 1; over++; overMax = Math.max(overMax, tmn - s); }
       else if (s > tmx + tolUnder) { status[k] = 2; under++; underMax = Math.max(underMax, s - tmx); }
+      if (onCell) onCell(i, j, status[k] === 1 ? s - tmn : status[k] === 2 ? s - tmx : 0, s - t);
     }
   }
   // iç delik
@@ -823,6 +950,7 @@ export function compare(stock, target, L, tolOver = 0.02, tolUnder = 0.03) {
     if (s > tx + tolOver) { innerOver++; innerStatus[i] = 1; }
     else if (s < tn - tolUnder && t > 0) { innerUnder++; innerStatus[i] = 2; }
     else if (s > 0 || t > 0) innerStatus[i] = 0;
+    if (onCell) onCell(i, null, innerStatus[i] === 1 ? tx - s : innerStatus[i] === 2 ? tn - s : 0, t - s);
   }
   return { status, innerStatus, over, under, overMax, underMax, cells, innerOver, innerUnder };
 }

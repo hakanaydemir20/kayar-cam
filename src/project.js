@@ -61,25 +61,25 @@ export function autoOperations(p) {
   }
   for (const fl of f.filter(x => x.type === 'flat')) {
     // düzlük boyuna sığan en büyük parmak freze (yoksa T12)
-    const fit = p.tools.filter(t => t.unit === 'cross' && t.type === 'endmill' && t.dia <= Math.abs(fl.z1 - fl.z0) + 1e-6).sort((a, b) => b.dia - a.dia)[0];
+    const fit = p.tools.filter(t => t.unit === 'cross' && t.type === 'endmill' && t.shape !== 'ball' && t.dia <= Math.abs(fl.z1 - fl.z0) + 1e-6).sort((a, b) => b.dia - a.dia)[0];
     ops.push(makeOp('flatMill', fit?.id ?? null, { featureId: fl.id }, 'Düzlük C' + fl.c));
   }
   for (const pk of f.filter(x => x.type === 'pocket')) {
     // cep çapından küçük en büyük parmak freze (helis için takım < cep)
-    const fit = p.tools.filter(t => t.unit === 'cross' && t.type === 'endmill' && t.dia < pk.dia - 1e-6).sort((a, b) => b.dia - a.dia)[0];
+    const fit = p.tools.filter(t => t.unit === 'cross' && t.type === 'endmill' && t.shape !== 'ball' && t.dia < pk.dia - 1e-6).sort((a, b) => b.dia - a.dia)[0];
     ops.push(makeOp('pocketMill', fit?.id ?? null, { featureId: pk.id }, 'Cep Ø' + pk.dia));
   }
-  const crossMill = (dia) => p.tools.find(t => t.unit === 'cross' && t.type === 'endmill' && (dia == null || Math.abs(t.dia - dia) < 1e-6));
+  const crossMill = (dia) => p.tools.find(t => t.unit === 'cross' && t.type === 'endmill' && t.shape !== 'ball' && (dia == null || Math.abs(t.dia - dia) < 1e-6));
   for (const pg of f.filter(x => x.type === 'polygon')) ops.push(makeOp('polygonMill', (crossMill(6) || crossMill())?.id ?? null, { featureId: pg.id }, `Çokgen ${pg.n}×AA${pg.af}`));
   for (const sl of f.filter(x => x.type === 'odSlot')) ops.push(makeOp('cylSlot', crossMill(sl.width)?.id ?? null, { featureId: sl.id }, `Çap Kanalı ${sl.width} (G7.1)`));
-  const smallest = p.tools.filter(t => t.unit === 'cross' && t.type === 'endmill').sort((a, b) => a.dia - b.dia)[0];
+  const smallest = p.tools.filter(t => t.unit === 'cross' && t.type === 'endmill' && t.shape !== 'ball').sort((a, b) => a.dia - b.dia)[0];
   for (const e of f.filter(x => x.type === 'engrave')) ops.push(makeOp('engrave', smallest?.id ?? null, { featureId: e.id }, `Yazı "${e.text}"`));
   const back = f.filter(x => x.type === 'axialHole' && x.side === 'back');
   const backMill = f.filter(x => (x.type === 'faceSlot' || x.type === 'facePolygon') && x.side === 'back');
   const needSub = back.length || backMill.length;
   if (needSub) ops.push(makeOp('pickoff'));
   ops.push(makeOp('cutoff', tt(p, 5)));
-  const backEnd = (dia) => p.tools.find(t => t.unit === 'back' && t.live && t.type === 'endmill' && (dia == null || Math.abs(t.dia - dia) < 1e-6));
+  const backEnd = (dia) => p.tools.find(t => t.unit === 'back' && t.live && t.type === 'endmill' && t.shape !== 'ball' && (dia == null || Math.abs(t.dia - dia) < 1e-6));
   for (const sl of backMill.filter(x => x.type === 'faceSlot')) ops.push(makeOp('backSlot', backEnd(sl.width)?.id ?? null, { featureId: sl.id }, `Arka Alın Kanalı ${sl.width}`));
   for (const pg of backMill.filter(x => x.type === 'facePolygon')) ops.push(makeOp('backPolar', backEnd()?.id ?? null, { featureId: pg.id }, `Arka Çokgen ${pg.n}×AA${pg.af} (G12.1)`));
   for (const h of back) {
@@ -174,6 +174,7 @@ export function migrate(p) {
   p.post = deep(POST_PROFILES[profileKey(p.post)], p.post);
   p.machine = deep(machineDef, p.machine);
   for (const t of p.tools) if (t.xPos == null) t.xPos = 0;
+  for (const t of p.tools) if (t.type === 'endmill') { if (t.shape !== 'ball') t.shape = 'flat'; else t.cornerR = (t.dia || 0) / 2; }   // eski projeler: uç şekli yok → düz
   if ((p.layout || 1) < 2) migrateLayout(p);
   fitStations(p);
   return p;

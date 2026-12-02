@@ -12,16 +12,17 @@ CAM for ONE machine: **STAR SB-20R Type G, Variation 04** (cartridge-type 5-spin
 - `docs/makine-yapilandirma.md` — machine configuration spec/schema (KULLANICI / PROGRAM / BİLİNMİYOR).
 - `docs/variation04-takim-yerlesimi.md` — Var.04 tooling layout (reference image still missing; put in `makine çizimi/`).
 - `docs/MUHENDISLIK_DOGRULAMA_RAPORU.md` + `docs/denetim/*.md` — Task 03 engineering audit (30 prioritized findings, 3 CRITICAL).
-- `docs/MUHENDISLIK_ON_DENETIMI.md`, `docs/HAKAN_CAM_DANISMANI.md`, `docs/SELCUK_DOGRULAMA.md` — Codex QA documents.
+- `docs/README.md` — index + status of every doc (Hakan/Selçuk/Beyza/Volkan roles, Selçuk sim test, simulation research, tool-library requirement).
 
 ## Architecture rule
 Toolpath computation (part coords) / machine kinematics (machine JSON, frames, stations, bodies) / NC generation (dialect writer+reader) / simulation stay independent. Machine numbers belong in machine JSON, not generators; post never computes geometry. Current code violates this in places (listed in MIMARI.md §6) — refactor only with approval.
 
 ## Code map (JS, `src/`)
-- `ops/generators.js` — all CAM ops (GEN.*): face, rough (z/profile/face), finish, groove, thread (G92/G76), center, drill (G83), tap (G84+M29), crossDrill, flatMill, areaMill, pocketMill (G19), polygonMill, cylSlot/engrave (G7.1), backTurn/backDrill/backTap/backSlot/backPolar (G12.1), cutoff, pickoff, eject, rechuck, midRechuck. `ops/simMill.js` — simultaneous 4-axis X-Y-Z-C (exact triangle drop-cutter; missing height = air, never 0). `ops/program.js` — two-channel builder (waits, overlap, segmentation; `K` branch = shop template). `ops/kayarTemplate.js` — shop P1/P2 skeleton. `ops/context.js` — profile envelope, limits.
+- `ops/generators.js` — all CAM ops (GEN.*): face, rough (z/profile/face), finish, groove, thread (G92/G76), center, drill (G83), tap (G84+M29), crossDrill, flatMill, areaMill, pocketMill (G19), polygonMill, cylSlot/engrave (G7.1), backTurn/backDrill/backTap/backSlot/backPolar (G12.1), cutoff, pickoff, eject, rechuck, midRechuck. `ops/simMill.js` (+ `ops/simMillSetup.js`, `ui/simMillWizard.js`) — simultaneous 4-axis X-Y-Z-C (exact triangle drop-cutter; missing height = air, never 0). `ops/program.js` — two-channel builder (waits, overlap, segmentation; `K` branch = shop template). `ops/kayarTemplate.js` — shop P1/P2 skeleton. `ops/context.js` — profile envelope, limits.
 - `toolpath/ir.js` — IR. `post/fanucStar.js` — post (Star + shop `kayar` dialect via `K`), `post/postProfileKayar.json` (DEFAULT for new projects; codes from real programs), `post/postProfile.json` (Star catalog, codes UNVERIFIED and conflicting with this machine — do not use for this machine), `post/ncFiles.js` — split/join P1/P2 files.
-- `sim/interpreter.js` — G-code interpreter (both dialects; shop: macros #n/[ ], T0200+Tn offset motion incl. Y, G28, G125 zero set, G130/G131/T29 frames, M82/M40/M41 sync waits, G87, G83/G84 W, M29 S Q, H, M6/M7, C-implies-C-axis, R arcs, auto tools from comments, T11–T13 ↔ front column). `sim/gcodeParser.js` (macro expansion). `sim/frames.js` (part↔machine; setGrip from P2 #530; pickRef per M82). `sim/stockSim.js` (z×θ grid material removal, overlap cycle, zeroSet, blade zRef). `sim/collision.js`, `sim/bodies.js`.
-- `tools/toolLibrary.js` — tools, `STATIONS`, insert geometry single source (`insertOutline` → mesh/2D/sim `insertLowerTable`/reach `insertEdges`; origin = FANUC imaginary tip). `machine/sb20r-g.json`. `view3d/`, `ui/` (app.js, settings: tools default `'active'`).
+- `sim/interpreter.js` — G-code interpreter (both dialects; shop: macros #n/[ ], T0200+Tn offset motion incl. Y, G28, G125 zero set, G130/G131/T29 frames, M82/M40/M41 sync waits, G87, G83/G84 W, M29 S Q, H, M6/M7, C-implies-C-axis, R arcs, auto tools from comments, T11–T13 ↔ front column). `sim/gcodeParser.js` (macro expansion). `sim/frames.js` (part↔machine; setGrip from P2 #530; pickRef per M82). `sim/stockSim.js` (z×θ grid material removal, overlap cycle, zeroSet, blade zRef). `sim/inspect.js` (Ölçüm window: profile, probe, section, volumes). `sim/collision.js`, `sim/bodies.js`.
+- `tools/toolLibrary.js` — tools, `STATIONS`, insert geometry single source (`insertOutline` → mesh/2D/sim `insertLowerTable`/reach `insertEdges`; origin = FANUC imaginary tip). `machine/sb20r-g.json`. `view3d/`, `ui/` (app.js, settings: tools default `'active'`; `gcodeEditor.js` `ChannelCodeEditor` = editable Path1/Path2, `joinChannelTexts`).
+- `tests/selcuk/simpairs.mjs` — Selçuk QA harness over real P1/P2 pairs (reads private folder).
 - Simulation interprets the **posted G-code text**, never the IR. X diameter-programmed. C sign: tool at C cuts part angle θ = −C.
 
 ## Shop dialect facts (observed in ~95 real P1/P2 pairs, private folder `../örnek cam dosyaları/` — never copy into repo)
@@ -32,7 +33,7 @@ Separate -P1/-P2 files; P1: macro header #531/#530/#529/#528/#120, `M98P9012`, `
 
 ## Commands
 - Dev: `npx vite --port 5173 --strictPort` (machine is low on memory; start only when asked)
-- Unit: `npx vitest run` (339 pass) · Build: `npx vite build`
+- Unit: `npx vitest run` (last full: 354/359 — spiral end-angle + 4 fuzz timeouts; low memory, prefer targeted runs) · Build: `npx vite build`
 - Real programs: `node tests/realprograms.mjs [-v]` (80/80 pairs error-free; reads private folder)
 - E2E (dev server running): `node tests/e2e/roughcheck.mjs`, `node tests/e2e/samplesall.mjs`; `uitest.mjs` uses `dist/`
 - Python: `python -m pytest analiz -q`

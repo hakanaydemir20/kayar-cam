@@ -3,11 +3,15 @@ import * as THREE from 'three';
 import { Viewer } from '../view3d/scene.js';
 import { MachineModel, poseOf } from '../view3d/machineMesh.js';
 import { buildPathLines } from '../view3d/pathLines.js';
+import { startProjectBridge } from './projectBridge.js';
 import { newProject, runPipeline, simulateText, autoOperations, saveProject, loadProject, clone, profileKey, postProfile } from '../project.js';
 import { splitChannels, joinChannelFiles } from '../post/ncFiles.js';
-import { StockSim, buildTarget, compare } from '../sim/stockSim.js';
+import { StockSim, Stock, buildTarget } from '../sim/stockSim.js';
+import { runJob, cancel as cancelJob } from '../workers/computeClient.js';
+import { startProgress } from './progressBar.js';
 import { COLLISION_DEFAULTS } from '../sim/collision.js';
 import { derivePart } from '../sim/derivePart.js';
+import { MarkMode } from './markMode.js';
 import { profileElements, profileRows, probeAt, sectionAt, volumes } from '../sim/inspect.js';
 import { OP_TYPES, defaultParams, pickGrip, MILL_PATTERNS } from '../ops/generators.js';
 import { makeOp } from '../ops/program.js';
@@ -59,10 +63,14 @@ export class App {
     // makine iç yapısı: makine çizimi (GLB) yüklenince sahne yeniden kurulur
     machineGlb(); onMachineGlb(() => { if (this.result) { this.buildScene(); this.stockSim?.seek(this.t); } });
     this.plot = new Plot2D($('viewport'));
+    this.mark = new MarkMode(this, $('viewport'));
     this.editor = new ChannelCodeEditor($('gedbox'), {
       colorize,
       onEdit: (text) => {
-        if (this.manual != null) { try { localStorage.setItem('kayarcam.manual.v1', text); } catch { /* */ } }   // yazılan kod kaybolmasın
+        if (this.manual != null) {
+          try { localStorage.setItem('kayarcam.manual.v1', text); } catch { /* */ }
+          if (this.project.part.source === 'gcode') this.projectBridge?.save(text);
+        }   // yazılan kod kaybolmasın
         // canlı yorum: her tuşta değil, yazma durunca (oynatmayı her tuşta kesmez)
         if (this.cfg.live) { clearTimeout(this._liveT); this._liveT = setTimeout(() => this.runManual(this.editor.value, { live: true }), 450); }
       },
@@ -76,6 +84,7 @@ export class App {
     this.setView2(this.view2 || '3d');
     this.applyUi();
     this.recalc();
+    if (window.__TAURI__) this.projectBridge = startProjectBridge(this);
     if (this.firstRun || this.cfg.startScreen) this.openStart();
   }
 
@@ -235,7 +244,7 @@ export class App {
       const s = localStorage.getItem(AUTOSAVE);
       if (!s) return null;
       const p = loadProject(s);
-      if (p.part.source === 'step' && p.part.stepB64) this._pendingStep = true;
+      if ((p.part.source === 'step' || p.part.source === 'gcode') && p.part.stepB64) this._pendingStep = true;
       return p;
     } catch { return null; }
   }
@@ -255,8 +264,8 @@ export class App {
     const c = this.cfg, b = document.body;
     document.documentElement.style.fontSize = (+c.uiScale || 100) + '%';
     document.documentElement.style.setProperty('--ui-z', String((+c.uiScale || 100) / 100));
-    document.documentElement.style.setProperty('--code-fs', (+c.codeFont || 12) + 'px');
-    document.documentElement.style.setProperty('--code-lh', Math.round((+c.codeFont || 12) * 1.5) + 'px');
+    document.documentElement.style.setProperty('--code-fs', Math.round((+c.codeFont || 12) * 1.5) + 'px');   // G-kod yazısı ×1.5
+    document.documentElement.style.setProperty('--code-lh', Math.round((+c.codeFont || 12) * 1.5 * 1.5) + 'px');
     b.classList.toggle('no-legend', !c.legend);
     b.classList.toggle('no-status', !c.statusbar);
     b.dataset.bg = c.bg;
@@ -266,6 +275,7 @@ export class App {
   }
   autosave() {
     try { localStorage.setItem(AUTOSAVE, saveProject(this.project)); } catch { /* kota */ }
+    this.projectBridge?.save();
   }
   status(txt, kind = '') {
     $('statusTxt').textContent = txt;
@@ -276,12 +286,44 @@ export class App {
     clearTimeout(this._tt); this._tt = setTimeout(() => t.classList.remove('on'), ms);
   }
 
+  /** Ağır hesabı worker'da çalıştır; ekranda ilerleme çubuğu + İptal. İptalde CancelledError (e.cancelled) fırlatır. */
+  async compute(kind, payload, label) {
+    const pr = startProgress(label, () => cancelJob(kind));
+    try { return await runJob(kind, payload, (f, l) => pr.update(f, l)); }
+    finally { pr.done(); }
+  }
+  /** Stok simülasyonunu sonuna kadar worker'da koştur → StockSim benzeri sonuç (stock, prev, collisions, state, opts, sim) */
+  async runStockJob(sim, opts, label, verify = false) {
+    const P = this.project;
+    // STEP metni gerekmez; ağ yalnız Verify hedefinde (simültane freze yüzeyi) kullanılır
+    const project = { ...P, part: { ...P.part, stepB64: undefined, mesh: verify ? P.part.mesh : null } };
+    const r = await this.compute('stockRunAll:' + label, { project, sim, opts, verify }, label);
+    for (const k of ['stock', 'prev']) if (r[k] && !(r[k] instanceof Stock)) Object.setPrototypeOf(r[k], Stock.prototype);
+    return { ...r, sim, resultStock() { return this.overlap ? this.prev : this.stock; } };
+  }
+
   // ------------------------------------------------------------ hesap
   recalc(keepTime = false) {
     this.status('Hesaplanıyor…', 'busy');
     const P = this.project;
     // boş (sıfırdan G-kod) projede elle yazılan kod CAM çıktısıyla ezilmez
     if (this.manual != null && P.part?.source === 'gcode' && !P.ops.length) { this.runManual(this.editor.value, { force: true }); return; }
+    // işlem listesi boş (yeni STEP / yeni parça): temiz sayfa — şablon G-kodu, plan ve simülasyon üretilmez, yalnız parça görünür
+    if (!P.ops.length && P.part?.source !== 'gcode') {
+      this.manual = null;
+      try { localStorage.setItem('kayarcam.manual.v1', ''); } catch { /* */ }
+      let sim = null;
+      try { sim = simulateText(P, '%\n$1\n$2\n%\n'); } catch { /* */ }
+      this.result = { built: null, posted: null, sim, errors: [], warnings: [] };
+      this._map = null;
+      this.playing = false; this.playUntil = null; $('playBtn').textContent = '▶';
+      this.applySim(false);
+      this.editor.setText('');
+      $('codeMode').textContent = 'CAM'; $('codeMode').className = 'chip';
+      this.status('İşlem yok — “Otomatik” ya da “İşlem ekle” ile başlayın', '');
+      this.autosave();
+      return;
+    }
     let res;
     try { res = runPipeline(P); } catch (e) { console.error(e); this.status('Hata', 'err'); this.toast('Hesaplama hatası: ' + e.message, 5000); return; }
     if (this.manual != null && this.manual !== res.posted?.text) this.toast('İşlem listesi değişti: G-kod CAM çıktısıyla yenilendi', 3500);
@@ -378,23 +420,26 @@ export class App {
     return ['%', '$1', 'O1000 (MANUEL PROGRAM)', 'G18 G21 G40 G80 G97 G99', tc, `G50 ${a}8000`, `G96 ${a}150 ${c.mainCW || 'M3'}`, `G0 X${(R + 2).toFixed(1)} Z-0.5`, 'G1 X0. F0.05', `G0 X${(R + 2).toFixed(1)}`, '', '%', ''].join('\n');
   }
 
-  runVerify() {
+  async runVerify() {
     if (!this.result?.sim) return;
-    const t0 = performance.now();
+    const t0 = performance.now(), res = this.result;
     this.status('Doğrulanıyor (Verify)…', 'busy');
-    setTimeout(() => {
-      try {
-        const ss = new StockSim(this.project, this.result.sim).runAll();
-        const T = buildTarget(this.project, ss.opts);
-        // G-koddan çıkarılan parçada hedef = kodun sonucu: karşılaştırma anlamsız (dönel olmayan kesimler sahte fazla kesim olur)
-        const c = this.project.part.source === 'gcode' ? { over: 0, under: 0, overMax: 0, underMax: 0, cells: 0, innerOver: 0, innerUnder: 0, status: null, skipped: true } : compare(ss.resultStock(), T, this.project.part.length);
-        this.verify = { ss, c, ms: performance.now() - t0 };
-        this.fin?.refreshComparison();
-        this.renderMsgs(); this.renderVerify(); this.applyVerifyColors(); this.renderRail();
-        const bad = this.result.errors.length + ss.collisions.length + (c.over ? 1 : 0) + (c.innerOver ? 1 : 0);
-        this.status(bad ? `${bad} sorun` : 'Hazır · Doğrulandı', bad ? 'err' : '');
-      } catch (e) { console.error(e); this.status('Verify hatası', 'err'); }
-    }, 20);
+    let ss;
+    try { ss = await this.runStockJob(res.sim, {}, 'Doğrulama (Verify)', true); }
+    catch (e) {
+      if (e.cancelled) { if (this.result === res) this.status('Verify iptal edildi'); return; }
+      console.error(e); this.status('Verify hatası', 'err'); return;
+    }
+    if (this.result !== res) return;   // bu arada program değişti: eski sonuç atılır
+    try {
+      // G-koddan çıkarılan parçada hedef = kodun sonucu: karşılaştırma anlamsız (worker'da atlanır)
+      const c = ss.c;
+      this.verify = { ss, c, ms: performance.now() - t0 };
+      this.fin?.refreshComparison();
+      this.renderMsgs(); this.renderVerify(); this.applyVerifyColors(); this.renderRail();
+      const bad = this.result.errors.length + ss.collisions.length + (c.over ? 1 : 0) + (c.innerOver ? 1 : 0);
+      this.status(bad ? `${bad} sorun` : 'Hazır · Doğrulandı', bad ? 'err' : '');
+    } catch (e) { console.error(e); this.status('Verify hatası', 'err'); }
   }
 
   computeOpTimes() {
@@ -437,6 +482,43 @@ export class App {
     this._faceHl = null; this.drawFaceSel();
     this.machine.update(this.stockSim, this.t, 0);
     this.fin?.rebuild();
+    if (this._pristineOf !== this.project) { this._pristineOf = this.project; this.simStarted = false; }
+    this.applyPristine();
+    this.mark?.redraw();
+  }
+  /** Simülasyon oynatılmadıkça yalnız parça (STEP) görünür, stok şeffaftır. Oynat / ileri sarınca normal görünüme geçer. */
+  applyPristine() {
+    if (!this.machine || !this.viewer) return;
+    const pre = !this.simStarted && !(this.t > 1e-6);
+    const cam = this.viewer.camera, PL = 1;   // katman 1: yalnız parça (STEP) + ışıklar
+    if (pre) {
+      if (this.ghost) this.ghost.visible = true;
+      this.ghost?.traverse(o => {
+        o.layers.enable(PL);
+        if (o === this._faceHl || !o.material) return;
+        // hayalet (saydam camgöbeği) yerine katı metal görünüm
+        if (!o.userData.ghostMat) o.userData.ghostMat = o.material;
+        if (o.isMesh) o.material = o.userData.solidMat ||= new THREE.MeshStandardMaterial({ color: 0xb9c2cc, metalness: 0.35, roughness: 0.42, side: THREE.DoubleSide });
+        else if (o.isLineSegments) o.material = o.userData.solidMat ||= new THREE.LineBasicMaterial({ color: 0x2a323c, transparent: true, opacity: 0.55 });
+      });
+      this.viewer.scene.traverse(o => { if (o.isLight) o.layers.enable(PL); });
+      cam.layers.set(PL);
+      // yeni parça: kamerayı parçaya odakla (çevir / evir ile incelenir)
+      if (this.ghost && this._framedOf !== this.project) {
+        this._framedOf = this.project;
+        this.ghost.updateWorldMatrix(true, true);
+        const box = new THREE.Box3().setFromObject(this.ghost);
+        if (!box.isEmpty()) {
+          const c = box.getCenter(new THREE.Vector3()), r = Math.max(5, box.getSize(new THREE.Vector3()).length() / 2);
+          const p = c.clone().add(new THREE.Vector3(0.55, 0.45, 1).normalize().multiplyScalar(r * 3.2));
+          this.viewer.pose(p, c, true);
+        }
+      }
+    } else {
+      if (cam.layers.mask !== 1) cam.layers.set(0);
+      this.ghost?.traverse(o => { if (o.userData.ghostMat && o.material !== o.userData.ghostMat) o.material = o.userData.ghostMat; });
+      if (this.ghost) this.ghost.visible = this.cfg.ghost || !!this._facePick;
+    }
   }
   applyOptions() {
     const c = this.cfg;
@@ -460,6 +542,7 @@ export class App {
     if (this._fc !== c.finishColor) { this._fc = c.finishColor; this.applyFinishColor(); }
     this.viewer.setFloor(body || cab);
     this.machine.setAxesVisible(c.axes);
+    this.applyPristine();
     this.applyPathVis(true);
     this.applyVerifyColors();
     if (this.fin?.on) { this.machine.root.visible = false; this.viewer.setFloor(false); }
@@ -532,6 +615,7 @@ export class App {
   }
   seek(t) {
     this.t = Math.max(0, Math.min(this.totalTime || 0, t));
+    if (this.t > 1e-6 && !this.simStarted) { this.simStarted = true; this.applyPristine(); }
     this.stockSim.seek(this.t);
     this.machine.update(this.stockSim, this.t, 0);
     this.plot.dirty = true;
@@ -623,7 +707,7 @@ export class App {
       try { t = await navigator.clipboard.readText(); } catch { this.toast('Pano okunamadı: editöre tıklayıp Ctrl+V ile yapıştırın', 4000); return; }
       if (!t.trim()) { this.toast('Panoda metin yok'); return; }
       this.editor.setText(t.replace(/\r/g, '')); this.runManual(this.editor.value, { start: true });
-      if (!this.deriveFromCode(true)) this.toast('G-kod yapıştırıldı');
+      if (!(await this.deriveFromCode(true))) this.toast('G-kod yapıştırıldı');
     });
     $('gDerive').addEventListener('click', () => this.deriveFromCode());
     $('gInspect').addEventListener('click', () => this.openInspect());
@@ -670,6 +754,11 @@ export class App {
       }
       const tg = e.target.tagName;
       if (tg === 'INPUT' || tg === 'SELECT' || tg === 'TEXTAREA' || $('modal').classList.contains('on')) return;
+      if (this.projectBridge && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyZ') {
+        e.preventDefault();
+        void this.projectBridge.undo();
+        return;
+      }
       if (e.code === 'Space') { e.preventDefault(); this.player('play'); }
       if (e.code === 'ArrowRight') this.player('fwd');
       if (e.code === 'ArrowLeft') this.player('back');
@@ -1446,13 +1535,14 @@ export class App {
     this.openModal('Sıfırdan G-kod yaz', box);
   }
   /** İşlenen parçanın ölçümü: G-kod sonuna kadar simüle edilir; profil elemanları, Z'de çap ve kesit (STEP gerekmez) */
-  openInspect(fine = false) {
+  async openInspect(fine = false) {
     const text = this.codeText();
     if (!text.trim() || !this.result?.sim) { this.toast('Önce G-kodu yazın ve ▶ ile çalıştırın', 3500); return; }
     const P = this.project, R = P.stock.barDia / 2;
     let S;
-    try { S = new StockSim(P, this.result.sim, fine ? { grid: { dz: 0.02, nth: 720 } } : {}).runAll().stock; }
-    catch (e) { console.error(e); this.toast('Simülasyon çalışmadı: ' + e.message, 4500); return; }
+    try { S = (await this.runStockJob(this.result.sim, fine ? { grid: { dz: 0.02, nth: 720 } } : {}, 'Ölçüm')).stock; }
+    catch (e) { if (e.cancelled) { this.toast('Ölçüm iptal edildi'); return; } console.error(e); this.toast('Simülasyon çalışmadı: ' + e.message, 4500); return; }
+    if (this.project !== P) return;
     const pe = profileElements(S, R);
     if (!pe.range) { this.toast('Malzeme kalmadı ya da kod malzemeye dokunmuyor', 3500); return; }
     const rg = pe.range, Lp = Math.max(0.1, rg.end - rg.front), rows = profileRows(S);
@@ -1525,13 +1615,14 @@ export class App {
     probe();
   }
   /** G-kodu sonuna kadar simüle et, kalan malzemeden bitmiş parçayı çıkar ve parça olarak ata (işlem listesi temizlenir) */
-  deriveFromCode(silent = false) {
+  async deriveFromCode(silent = false) {
     const text = this.codeText();
     if (!text.trim() || !this.result?.sim) return false;
-    const P = this.project;
+    const P = this.project, res = this.result;
     let d;
-    try { const ss = new StockSim(P, this.result.sim).runAll(); d = derivePart(ss.stock, P.stock.barDia / 2, P.part.source === 'gcode' ? P.part.name : 'G-kod parçası'); }
-    catch (e) { console.error(e); this.toast('Parça çıkarılamadı: ' + e.message, 4500); return false; }
+    try { const ss = await this.runStockJob(res.sim, {}, 'Koddan parça'); d = derivePart(ss.stock, P.stock.barDia / 2, P.part.source === 'gcode' ? P.part.name : 'G-kod parçası'); }
+    catch (e) { if (e.cancelled) { if (!silent) this.toast('Parça çıkarma iptal edildi'); return false; } console.error(e); this.toast('Parça çıkarılamadı: ' + e.message, 4500); return false; }
+    if (this.project !== P || this.result !== res || this.codeText() !== text) return false;   // bu arada kod/proje değişti
     if (!d.part) { if (!silent) this.toast(d.info, 3500); return false; }
     P.part = d.part; P.name = d.part.name; P.ops = [];
     if ((P.zero?.zShift || 0) > d.L) P.zero = { zShift: 0, label: 'Ön alın merkezi' };
@@ -1645,6 +1736,7 @@ export class App {
       blade || t.type === 'thread' ? F('noseR', 'Uç radyüsü', 'mm') : null,
       t.type === 'tap' || t.type === 'ltap' ? F('pitch', 'Hatve', 'mm') : null,
       t.type === 'drill' || t.type === 'center' || t.type === 'ldrill' ? F('tipAngle', 'Uç açısı', '°') : null,
+      t.type === 'endmill' ? field(t, 'shape', 'Uç şekli', '', 'select:x', change, { items: [['flat', 'Düz uçlu'], ['ball', 'Küre uçlu (R = D/2)']] }) : null,
       rot && t.type !== 'tap' && t.type !== 'ltap' ? F('flutes', 'Ağız sayısı', 'adet', 'int') : null,
       F('length', 'Çıkıntı boyu', 'mm')]);
     const mat = MATERIALS[P.stock.material] || MATERIALS.free;
@@ -1690,6 +1782,7 @@ export class App {
       else { t.insertShape = ic.shape; t.insertSize = ic.size; if (ic.noseR != null) t.noseR = ic.noseR; this.toast(`${INSERT_SHAPES[ic.shape].label} · kenar ${ic.size} mm${ic.noseR != null ? ' · burun R' + ic.noseR : ''}${ic.clearance != null ? ' · serbest açı ' + ic.clearance + '°' : ''}`, 4000); }
     }
     if (INSERT_SHAPES[t.insertShape]) t.insertAngle = INSERT_SHAPES[t.insertShape].angle;
+    if (t.type === 'endmill') { if (t.shape !== 'ball') t.shape = 'flat'; if (t.shape === 'ball') t.cornerR = (t.dia || 0) / 2; else delete t.cornerR; }
     this.recalc(true);
   }
   /** Takım yollarının hepsini aç / kapat (araç çubuğu düğmesi, kısayol T) */
@@ -1776,9 +1869,11 @@ export class App {
     if (cmd === 'play') {
       if (this.t >= this.totalTime - 1e-6) this.seek(0);
       this.playing = !this.playing;
+      if (this.playing && !this.simStarted) { this.simStarted = true; this.applyPristine(); }
       $('playBtn').textContent = this.playing ? '❚❚' : '▶';
       if (this.playing && this.cfg.verify) { this.cfg.verify = false; this.setCfg('verify'); }
-    } else if (cmd === 'start') { this.playing = false; $('playBtn').textContent = '▶'; this.seek(0); }
+    } else if (cmd === 'stop') { this.playing = false; this.playUntil = null; $('playBtn').textContent = '▶'; this.seek(0); this.simStarted = false; this.applyPristine(); }
+    else if (cmd === 'start') { this.playing = false; $('playBtn').textContent = '▶'; this.seek(0); }
     else if (cmd === 'end') { this.playing = false; $('playBtn').textContent = '▶'; this.seek(this.totalTime); }
     else if (cmd === 'fwd' || cmd === 'back') {
       this.playing = false; $('playBtn').textContent = '▶';
@@ -2404,7 +2499,8 @@ export class App {
   async reviveStep() {
     this.reviveToolModels().then(n => { if (n) this.recalc(true); });
     const p = this.project.part;
-    if (p.source !== 'step' || !p.stepB64 || p.mesh) return;
+    // elle G-kod modunda (source 'gcode') da STEP hedefi korunur: gözle kontrol için model yüklenir
+    if ((p.source !== 'step' && p.source !== 'gcode') || !p.stepB64 || p.mesh) return;
     try {
       const res = await importStepFile(null, p.stepB64, { flip: !!p.flip, axisFaceId: p.axisFaceId, fmt: p.meshFmt });
       p.mesh = res.part.mesh; p.fixture = res.part.fixture;

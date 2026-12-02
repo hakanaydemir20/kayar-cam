@@ -6,3 +6,9 @@ görseller/
 makine çizimi/
 3d çizimler/
 /*.png
+
+# generated
+__pycache__/
+.pytest_cache/
+*.log
+.claude/settings.local.json
